@@ -14058,6 +14058,7 @@ pub(crate) mod tests {
                     gpui::MouseButton::Right,
                     gpui::Modifiers::default(),
                 );
+                assert!(cx.debug_bounds("MENU_ITEM-Quote in Chat").is_none());
                 let copy = cx
                     .debug_bounds(menu_item)
                     .expect("thinking selection copy command");
@@ -14128,6 +14129,239 @@ pub(crate) mod tests {
                 assert_eq!(copied.as_deref(), Some(expected));
             }
         }
+    }
+
+    fn quote_test_response_position(cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+        let bounds = cx
+            .debug_bounds("message-content-1-0-0")
+            .expect("first response");
+        bounds.origin + point(px(12.), bounds.size.height / 2.)
+    }
+
+    fn open_quote_test_context_menu(
+        cx: &mut VisualTestContext,
+        position: gpui::Point<gpui::Pixels>,
+    ) {
+        cx.simulate_mouse_down(
+            position,
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+        cx.simulate_mouse_up(
+            position,
+            gpui::MouseButton::Right,
+            gpui::Modifiers::default(),
+        );
+    }
+
+    fn select_quote_test_word(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+        cx.simulate_event(gpui::MouseDownEvent {
+            position,
+            button: gpui::MouseButton::Left,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(
+            position,
+            gpui::MouseButton::Left,
+            gpui::Modifiers::default(),
+        );
+    }
+
+    #[gpui::test]
+    async fn test_quote_in_chat_appends_selected_markdown_without_sending(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("**first** followed by other words".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection.clone(), "First prompt", cx).await;
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("This is the latest response".into()),
+        )]);
+        thread
+            .update(cx, |thread, cx| thread.send_raw("Second prompt", cx))
+            .await
+            .expect("second prompt should succeed");
+        cx.run_until_parked();
+
+        let composer = message_editor(&conversation_view, cx);
+        let acp_v1::ContentBlock::Image(image) = png_image() else {
+            panic!("expected an image fixture");
+        };
+        let attachment =
+            acp_v2::ContentBlock::Image(acp_v2::ImageContent::new(image.data, image.mime_type));
+        composer.update_in(cx, |editor, window, cx| {
+            editor.set_message(
+                vec![attachment.clone(), "existing draft".into()],
+                window,
+                cx,
+            );
+            editor.editor().update(cx, |editor, cx| {
+                editor.buffer().update(cx, |buffer, cx| {
+                    buffer.set_group_interval(Duration::from_secs(10), cx);
+                });
+            });
+            editor.set_cursor_offset(0, window, cx);
+        });
+        cx.run_until_parked();
+
+        let entry_count = thread.read_with(cx, |thread, _| thread.entries().len());
+        let position = quote_test_response_position(cx);
+        open_quote_test_context_menu(cx, position);
+        assert!(cx.debug_bounds("MENU_ITEM-Quote in Chat").is_none());
+        let copy_response = cx
+            .debug_bounds("MENU_ITEM-Copy This Agent Response")
+            .expect("unselected response's copy action");
+        cx.simulate_click(copy_response.center(), gpui::Modifiers::default());
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep me".into())));
+        cx.run_until_parked();
+
+        composer.update_in(cx, |editor, window, cx| {
+            editor.set_cursor_offset(editor.text(cx).len(), window, cx);
+            editor.focus_handle(cx).focus(window, cx);
+        });
+        cx.simulate_input(" with more typing");
+        let draft = composer.read_with(cx, |editor, cx| editor.text(cx));
+        assert!(draft.ends_with("existing draft with more typing"));
+        composer.update_in(cx, |editor, window, cx| {
+            editor.set_cursor_offset(0, window, cx);
+        });
+
+        select_quote_test_word(cx, position);
+        open_quote_test_context_menu(cx, position);
+        let quote = cx
+            .debug_bounds("MENU_ITEM-Quote in Chat")
+            .expect("quote action");
+        let copy_markdown = cx
+            .debug_bounds("MENU_ITEM-Copy as Markdown")
+            .expect("copy Markdown action");
+        assert!(quote.origin.y > copy_markdown.origin.y);
+        cx.simulate_click(quote.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        let expected = format!("{draft}\n\n> **first**\n\n");
+        composer.update_in(cx, |editor, window, cx| {
+            assert_eq!(editor.text(cx), expected);
+            assert!(editor.focus_handle(cx).is_focused(window));
+        });
+        assert_eq!(
+            thread.read_with(cx, |thread, _| thread.entries().len()),
+            entry_count
+        );
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("keep me")
+        );
+
+        cx.simulate_input("follow up");
+        cx.run_until_parked();
+        let followed_up = format!("{expected}follow up");
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            followed_up
+        );
+
+        cx.dispatch_action(editor::actions::Undo);
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            expected
+        );
+        cx.dispatch_action(editor::actions::Undo);
+        assert_eq!(composer.read_with(cx, |editor, cx| editor.text(cx)), draft);
+        cx.dispatch_action(editor::actions::Redo);
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            expected
+        );
+        cx.dispatch_action(editor::actions::Redo);
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            followed_up
+        );
+        let blocks = composer
+            .update(cx, |editor, cx| editor.draft_contents(cx))
+            .await
+            .expect("quoted draft");
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+        );
+
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        thread.read_with(cx, |thread, cx| {
+            assert!(thread.entries().iter().skip(entry_count).any(|entry| {
+                matches!(entry, AgentThreadEntry::UserMessage(message)
+                if message.content.blocks().any(|block| {
+                    block.markdown().is_some_and(|markdown| {
+                        markdown.read(cx).source().contains("> **first**\n\nfollow up")
+                    })
+                }))
+            }));
+        });
+    }
+
+    #[gpui::test]
+    async fn test_quote_in_chat_native_agent_sends_quote_in_follow_up(cx: &mut TestAppContext) {
+        let (conversation_view, native_thread, provider, cx) = setup_native_thread(cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let model = native_thread.read_with(cx, |thread, _| thread.model().unwrap().clone());
+        let thread_view = active_thread(&conversation_view, cx);
+        let composer = message_editor(&conversation_view, cx);
+        composer.update_in(cx, |editor, window, cx| {
+            editor.set_text("First prompt", window, cx);
+        });
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+        assert_eq!(provider.pending_completions_for(&model).len(), 1);
+        provider.send_last_text(&model, "**quoted** but not these words");
+        provider.end_last(&model);
+        cx.run_until_parked();
+
+        let pending_before_quote = provider.pending_completions_for(&model);
+        let position = quote_test_response_position(cx);
+        select_quote_test_word(cx, position);
+        open_quote_test_context_menu(cx, position);
+        let quote = cx
+            .debug_bounds("MENU_ITEM-Quote in Chat")
+            .expect("quote action");
+        cx.simulate_click(quote.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+
+        assert_eq!(
+            composer.read_with(cx, |editor, cx| editor.text(cx)),
+            "> **quoted**\n\n"
+        );
+        assert_eq!(
+            provider.pending_completions_for(&model),
+            pending_before_quote
+        );
+        cx.simulate_input("follow up");
+        thread_view.update_in(cx, |view, window, cx| view.send(window, cx));
+        cx.run_until_parked();
+
+        let requests = provider.pending_completions_for(&model);
+        let follow_up = requests
+            .iter()
+            .find(|request| {
+                request.messages.iter().any(|message| {
+                    message
+                        .string_contents()
+                        .contains("> **quoted**\n\nfollow up")
+                })
+            })
+            .expect("native model request includes the quote and follow-up");
+        provider.send_text(&model, follow_up, "Follow-up response.");
+        provider.end_stream(&model, follow_up);
+        cx.run_until_parked();
     }
 
     #[gpui::test]

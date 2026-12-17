@@ -8045,7 +8045,7 @@ impl ThreadView {
                                     div()
                                         .id(("assistant-message-chunk", chunk_ix))
                                         .child(self.render_message_content(
-                                            entry_ix, chunk_ix, block, window, cx,
+                                            entry_ix, chunk_ix, block, true, window, cx,
                                         ))
                                         .into_any_element()
                                 })
@@ -9178,6 +9178,7 @@ impl ThreadView {
         entry_ix: usize,
         chunk_ix: usize,
         content: &acp_thread::MessageContent,
+        allow_quote_action: bool,
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
@@ -9198,6 +9199,7 @@ impl ThreadView {
                         .child(self.render_message_context_menu(
                             entry_ix,
                             block.markdown().cloned(),
+                            allow_quote_action,
                             content,
                             cx,
                         ))
@@ -9274,7 +9276,13 @@ impl ThreadView {
                         this.toggle_thinking_block_expansion(key, window, cx);
                     }))
                     .map(|header| {
-                        self.render_message_context_menu(entry_ix, None, header.into_any(), cx)
+                        self.render_message_context_menu(
+                            entry_ix,
+                            None,
+                            false,
+                            header.into_any(),
+                            cx,
+                        )
                     }),
             )
             .when(is_open, |this| {
@@ -9293,11 +9301,9 @@ impl ThreadView {
                                     this.track_scroll(&scroll_handle)
                                 })
                                 .overflow_hidden()
-                                .child(
-                                    self.render_message_content(
-                                        entry_ix, chunk_ix, chunk, window, cx,
-                                    ),
-                                ),
+                                .child(self.render_message_content(
+                                    entry_ix, chunk_ix, chunk, false, window, cx,
+                                )),
                         )
                         .when(is_constrained, |this| {
                             this.child(div().absolute().inset_0().size_full().bg(linear_gradient(
@@ -9315,6 +9321,7 @@ impl ThreadView {
         &self,
         entry_ix: usize,
         markdown: Option<Entity<Markdown>>,
+        allow_quote_action: bool,
         message_body: AnyElement,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -9339,6 +9346,20 @@ impl ThreadView {
                         .and_then(|markdown| markdown.context_menu_selected_text().cloned());
                     let selected_markdown = markdown
                         .and_then(|markdown| markdown.context_menu_selected_markdown().cloned());
+
+                    let quote_selection = if allow_quote_action
+                        && selected_text
+                            .as_ref()
+                            .is_some_and(|text| !text.trim().is_empty())
+                        && !this.message_editor.read(cx).editor().read(cx).read_only(cx)
+                    {
+                        selected_markdown
+                            .as_ref()
+                            .filter(|markdown| !markdown.trim().is_empty())
+                            .cloned()
+                    } else {
+                        None
+                    };
 
                     let copy_this_agent_response =
                         ContextMenuEntry::new("Copy This Agent Response").handler({
@@ -9415,6 +9436,13 @@ impl ThreadView {
                                 },
                             )
                         })
+                        .when_some(quote_selection, |menu, selection| {
+                            menu.entry("Quote in Chat", None, move |window, cx| {
+                                entity.update(cx, |this, cx| {
+                                    this.quote_selection_in_composer(&selection, window, cx);
+                                });
+                            })
+                        })
                         .item(copy_this_agent_response)
                         .separator()
                         .item(scroll_item)
@@ -9422,6 +9450,29 @@ impl ThreadView {
                 })
             })
             .into_any_element()
+    }
+
+    fn quote_selection_in_composer(
+        &mut self,
+        selection: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.message_editor.update(cx, |composer, cx| {
+            let editor = composer.editor().clone();
+            if editor.read(cx).read_only(cx) {
+                return;
+            }
+
+            let draft = composer.text(cx);
+            let insertion = format_quote_in_chat(&draft, selection);
+            // Keep the quote separate from typing on either side of it in undo history.
+            editor.update(cx, |editor, cx| editor.finalize_last_transaction(cx));
+            composer.set_cursor_offset(draft.len(), window, cx);
+            composer.insert_text(&insertion, window, cx);
+            editor.update(cx, |editor, cx| editor.finalize_last_transaction(cx));
+            composer.focus_handle(cx).focus(window, cx);
+        });
     }
 
     fn agent_message_copy_index(
@@ -9597,7 +9648,14 @@ impl ThreadView {
                     .pl_3()
                     .border_l_2()
                     .border_color(cx.theme().colors().border)
-                    .child(self.render_message_content(entry_ix, 0, &message.content, window, cx)),
+                    .child(self.render_message_content(
+                        entry_ix,
+                        0,
+                        &message.content,
+                        false,
+                        window,
+                        cx,
+                    )),
             )
     }
 
@@ -16517,4 +16575,50 @@ pub(crate) fn reset_fast_mode_warnings(cx: &mut App) {
             .log_err();
     })
     .detach();
+}
+
+fn format_quote_in_chat(draft: &str, selection: &str) -> String {
+    let mut insertion = String::new();
+    if !draft.is_empty() && !draft.ends_with("\n\n") {
+        if !draft.ends_with('\n') {
+            insertion.push('\n');
+        }
+        insertion.push('\n');
+    }
+
+    for line in selection.lines() {
+        insertion.push('>');
+        if !line.is_empty() {
+            insertion.push(' ');
+            insertion.push_str(line);
+        }
+        insertion.push('\n');
+    }
+    insertion.push('\n');
+    insertion
+}
+
+#[cfg(test)]
+mod quote_in_chat_tests {
+    use super::format_quote_in_chat;
+
+    #[test]
+    fn formats_each_selected_line() {
+        assert_eq!(
+            format_quote_in_chat("", "First **paragraph**.\n\n```rust\n    let x = 1;\n```\n"),
+            "> First **paragraph**.\n>\n> ```rust\n>     let x = 1;\n> ```\n\n"
+        );
+    }
+
+    #[test]
+    fn adds_only_the_missing_line_breaks_after_the_draft() {
+        for (draft, insertion) in [
+            ("", "> selected\n\n"),
+            ("draft", "\n\n> selected\n\n"),
+            ("draft\n", "\n> selected\n\n"),
+            ("draft\n\n", "> selected\n\n"),
+        ] {
+            assert_eq!(format_quote_in_chat(draft, "selected"), insertion);
+        }
+    }
 }
