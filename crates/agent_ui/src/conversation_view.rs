@@ -4031,9 +4031,11 @@ impl ConversationView {
     pub fn expand_tool_call(&mut self, tool_call_id: acp_v2::ToolCallId, cx: &mut Context<Self>) {
         if let Some(active) = self.active_thread() {
             active.update(cx, |active, cx| {
+                active.expand_compact_tool_call(&tool_call_id, cx);
                 active.entry_view_state.update(cx, |state, _cx| {
                     state.expand_tool_call(tool_call_id);
                 });
+                cx.notify();
             });
             cx.notify();
         }
@@ -12986,8 +12988,37 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_compact_tool_group_is_visible_when_following_tail(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (thread_view, cx) = setup_pending_scroll_restore(131, cx).await;
+        let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
+        draw_restored_thread(&thread_view, cx);
+        list_state.scroll_to_end();
+        cx.run_until_parked();
+        draw_restored_thread(&thread_view, cx);
+        assert!(list_state.is_following_tail());
+        let group = list_state
+            .bounds_for_item(8)
+            .expect("collapsed group at tail");
+        assert!(group.size.height > px(0.0));
+        assert!(group.bottom() <= list_state.viewport_bounds().bottom());
+        assert_eq!(list_state.item_count(), 139);
+    }
+
+    #[gpui::test]
     async fn test_scrollbar_drag_cancels_pending_restore(cx: &mut TestAppContext) {
         init_test(cx);
+        // This fixture needs the forty individual tool rows to create
+        // scrollable overflow before the pending restore has been measured.
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    compact_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         for draw_during_drag in [false, true] {
             let (thread_view, cx) = setup_pending_scroll_restore(40, cx).await;
             let list_state = thread_view.read_with(cx, |view, _| view.list_state.clone());
@@ -17789,8 +17820,161 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_compact_tool_calls_expand_in_three_stages(cx: &mut TestAppContext) {
+        init_test(cx);
+        assert!(cx.read(|cx| AgentSettings::get_global(cx).compact_tool_calls));
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        for (id, title) in [("first", "Read first file"), ("second", "Read second file")] {
+            thread.update(cx, |thread, cx| {
+                thread
+                    .upsert_wire_tool_call(
+                        acp_v2::ToolCallUpdate::new(id)
+                            .title(title)
+                            .kind(acp_v2::ToolKind::Read)
+                            .status(acp_v2::ToolCallStatus::Completed)
+                            .raw_input(serde_json::json!({"path": id}))
+                            .content(vec!["File output".into()]),
+                        cx,
+                    )
+                    .expect("tool call");
+            });
+        }
+        cx.run_until_parked();
+
+        let group = cx
+            .debug_bounds("compact-tool-group-0")
+            .expect("collapsed group");
+        assert!(cx.debug_bounds("compact-tool-detail-0").is_none());
+        assert!(cx.debug_bounds("compact-tool-detail-1").is_none());
+        assert!(cx.debug_bounds("tool-call-first-compact").is_none());
+
+        cx.simulate_click(group.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        let first = cx
+            .debug_bounds("compact-tool-detail-0")
+            .expect("first call");
+        let second = cx
+            .debug_bounds("compact-tool-detail-1")
+            .expect("second call");
+        assert!(first.top() < second.top());
+        assert!(cx.debug_bounds("tool-call-first-compact").is_none());
+
+        cx.simulate_click(first.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-first-compact").is_some());
+        assert!(cx.debug_bounds("compact-tool-input-0").is_some());
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_none());
+        let output = cx
+            .debug_bounds("compact-tool-output-0")
+            .expect("output disclosure");
+        cx.simulate_click(output.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("tool-call-output-0-0").is_some());
+
+        // A settings change must restore ungrouped legacy cards without
+        // modifying the ACP entries.
+        cx.update(|_, cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    compact_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("compact-tool-group-0").is_none());
+        assert!(cx.debug_bounds("tool-call-first-standalone").is_some());
+        assert!(cx.debug_bounds("tool-call-second-standalone").is_some());
+        assert_eq!(thread.read_with(cx, |thread, _| thread.entries().len()), 2);
+    }
+
+    #[gpui::test]
+    async fn test_compact_tool_terminal_command_and_output_are_separate(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::default_response(), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("command")
+                        .title("printf hello")
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Terminal(
+                            acp_v2::Terminal::new("display"),
+                        )]),
+                    cx,
+                )
+                .expect("terminal tool");
+            thread
+                .upsert_display_terminal(
+                    "display".into(),
+                    acp_thread::DisplayTerminalPatch {
+                        capabilities: Default::default(),
+                        command: agent_client_protocol::schema::MaybeUndefined::Value(
+                            "printf hello".into(),
+                        ),
+                        output: agent_client_protocol::schema::MaybeUndefined::Value(
+                            acp_thread::DisplayTerminalOutput {
+                                data: b"hello".to_vec(),
+                                meta: None,
+                            },
+                        ),
+                        exit_status: agent_client_protocol::schema::MaybeUndefined::Value(
+                            acp_v2::TerminalExitStatus::new().exit_code(0),
+                        ),
+                        ..Default::default()
+                    },
+                    cx,
+                )
+                .expect("terminal snapshot");
+        });
+        cx.run_until_parked();
+        let terminal_id = thread.read_with(cx, |thread, _| {
+            thread
+                .terminal(acp_v2::TerminalId::new("display"))
+                .expect("terminal")
+                .entity_id()
+        });
+        for selector in ["compact-tool-group-0", "compact-tool-detail-0"] {
+            assert!(cx.debug_bounds("compact-terminal-command-0").is_none());
+            assert!(cx.debug_bounds("compact-terminal-content-0").is_none());
+            let bounds = cx.debug_bounds(selector).expect("compact disclosure");
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("compact-terminal-command-0").is_some());
+        assert!(cx.debug_bounds("compact-terminal-content-0").is_none());
+        let selector: &'static str =
+            Box::leak(format!("terminal-tool-output-control-{terminal_id}").into_boxed_str());
+        let output = cx
+            .debug_bounds(selector)
+            .expect("terminal output disclosure");
+        cx.simulate_click(output.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("compact-terminal-content-0").is_some());
+    }
+
+    #[gpui::test]
     async fn test_terminal_snapshots_reuse_the_read_only_tool_view(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    compact_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
@@ -17927,6 +18111,15 @@ pub(crate) mod tests {
         cx: &mut TestAppContext,
     ) {
         init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    compact_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         for (exit_status, failure_selector) in [
             (
                 acp_v1::TerminalExitStatus::new().exit_code(7),
@@ -18077,6 +18270,15 @@ pub(crate) mod tests {
     #[gpui::test]
     async fn test_acp_owned_terminal_tool_card_is_interactive(cx: &mut TestAppContext) {
         init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    compact_tool_calls: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
         let (conversation_view, cx) =
             setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
         add_to_workspace_with_size(conversation_view.clone(), true, cx);
