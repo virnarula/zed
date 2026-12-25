@@ -7407,17 +7407,20 @@ mod tests {
         });
         cx.run_until_parked();
 
-        let thread_view = panel.read_with(cx, |panel, cx| panel.active_thread_view(cx).unwrap());
-        thread_view.update(cx, |thread_view, cx| {
-            thread_view.entry_view_state.update(cx, |state, _cx| {
-                state.expand_tool_call(tool_call_id);
-            });
-            cx.notify();
-        });
-
         panel.update_in(cx, |panel, window, cx| {
             panel.toggle_zoom(&ToggleZoom, window, cx);
         });
+        cx.run_until_parked();
+
+        for selector in [
+            "compact-tool-group-0",
+            "compact-tool-detail-0",
+            "compact-tool-output-0",
+        ] {
+            let bounds = cx.debug_bounds(selector).expect("compact tool disclosure");
+            cx.simulate_click(bounds.center(), Modifiers::default());
+            cx.run_until_parked();
+        }
 
         // The thread receives only tool-call updates, so entry index 0 should remain stable.
         let output_bounds = cx

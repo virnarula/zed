@@ -20,6 +20,7 @@ pub struct TerminalToolHeader {
     hover_group: SharedString,
     working_dir: SharedString,
     is_expanded: bool,
+    label_output_disclosure: bool,
     elapsed: Option<Duration>,
     running: bool,
     truncated_tooltip: Option<SharedString>,
@@ -46,6 +47,7 @@ impl TerminalToolHeader {
             hover_group: hover_group.into(),
             working_dir: working_dir.into(),
             is_expanded,
+            label_output_disclosure: false,
             elapsed: None,
             running: false,
             truncated_tooltip: None,
@@ -64,6 +66,11 @@ impl TerminalToolHeader {
     pub fn rounded_corners(mut self, top: bool, bottom: bool) -> Self {
         self.rounded_top = top;
         self.rounded_bottom = bottom;
+        self
+    }
+
+    pub fn label_output_disclosure(mut self, label: bool) -> Self {
+        self.label_output_disclosure = label;
         self
     }
 
@@ -131,6 +138,7 @@ impl RenderOnce for TerminalToolHeader {
             hover_group,
             working_dir,
             is_expanded,
+            label_output_disclosure,
             elapsed,
             running,
             truncated_tooltip,
@@ -171,13 +179,37 @@ impl RenderOnce for TerminalToolHeader {
                         .truncate_start(),
                 ),
             )
-            .child(
-                Disclosure::new(child_id("disclosure"), is_expanded)
-                    .opened_icon(IconName::ChevronUp)
-                    .closed_icon(IconName::ChevronDown)
-                    .visible_on_hover(&hover_group)
-                    .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
-            )
+            .map(|header| {
+                if label_output_disclosure {
+                    header.child(
+                        div()
+                            .flex_none()
+                            .debug_selector(|| format!("terminal-tool-output-control-{id}"))
+                            .child(
+                                Button::new(
+                                    child_id("disclosure"),
+                                    if is_expanded {
+                                        "Hide Output"
+                                    } else {
+                                        "Show Output"
+                                    },
+                                )
+                                .label_size(LabelSize::XSmall)
+                                .when_some(on_toggle_expand, |button, handler| {
+                                    button.on_click(handler)
+                                }),
+                            ),
+                    )
+                } else {
+                    header.child(
+                        Disclosure::new(child_id("disclosure"), is_expanded)
+                            .opened_icon(IconName::ChevronUp)
+                            .closed_icon(IconName::ChevronDown)
+                            .visible_on_hover(&hover_group)
+                            .when_some(on_toggle_expand, |this, handler| this.on_click(handler)),
+                    )
+                }
+            })
             .when(show_elapsed, |header| {
                 let elapsed = elapsed.unwrap_or_default();
                 header.child(

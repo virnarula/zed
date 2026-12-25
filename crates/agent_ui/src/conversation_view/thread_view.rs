@@ -6,7 +6,7 @@ use crate::{
     thread_metadata_store::{ThreadId, ThreadMetadataStore},
 };
 use agent_client_protocol::v2::schema as acp_v2;
-use std::{cell::RefCell, path::Path};
+use std::{cell::RefCell, ops::Range, path::Path};
 
 use acp_thread::{
     Elicitation, ElicitationEntryId, ElicitationStatus, ForegroundActivity, OutputTokensUpdate,
@@ -761,6 +761,10 @@ pub struct ThreadView {
     pub list_state: ListState,
     pub session_capabilities: SharedSessionCapabilities,
     pub expanded_tool_call_raw_inputs: HashSet<acp_v2::ToolCallId>,
+    compact_tool_groups: Vec<Option<Range<usize>>>,
+    expanded_compact_tool_groups: HashSet<acp_v2::ToolCallId>,
+    expanded_compact_tool_details: HashSet<acp_v2::ToolCallId>,
+    expanded_compact_tool_outputs: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_authorization_details: HashSet<acp_v2::ToolCallId>,
     collapsed_sandbox_network_details: HashSet<acp_v2::ToolCallId>,
     /// Sandbox escalation prompts whose "surprising Unicode" warning the user
@@ -877,6 +881,7 @@ enum ThreadControlsPosition {
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum ToolCallLayout {
     Standalone,
+    Compact,
     Embedded,
     Floating,
 }
@@ -888,6 +893,7 @@ impl ToolCallLayout {
     fn id_str(self) -> &'static str {
         match self {
             ToolCallLayout::Standalone => "standalone",
+            ToolCallLayout::Compact => "compact",
             ToolCallLayout::Embedded => "embedded",
             ToolCallLayout::Floating => "floating",
         }
@@ -1059,6 +1065,7 @@ impl ThreadView {
 
         subscriptions.push(cx.observe(&thread, |_, _, cx| cx.notify()));
         subscriptions.push(cx.observe(&conversation, |_, _, cx| cx.notify()));
+        subscriptions.push(cx.observe_global::<settings::SettingsStore>(|_, cx| cx.notify()));
         subscriptions.push(cx.subscribe(&thread, |this, _, event, cx| {
             if matches!(
                 event,
@@ -1375,6 +1382,10 @@ impl ThreadView {
             last_token_limit_telemetry: None,
             thread_feedback: Default::default(),
             expanded_tool_call_raw_inputs: HashSet::default(),
+            compact_tool_groups: Vec::new(),
+            expanded_compact_tool_groups: HashSet::default(),
+            expanded_compact_tool_details: HashSet::default(),
+            expanded_compact_tool_outputs: HashSet::default(),
             collapsed_sandbox_authorization_details: HashSet::default(),
             collapsed_sandbox_network_details: HashSet::default(),
             acknowledged_confusable_warnings: HashSet::default(),
@@ -7804,8 +7815,400 @@ fn sandbox_network_rows(network: &SandboxNetPolicy) -> Vec<SandboxRow> {
     }
 }
 
+// Keep the underlying list indices unchanged: one row hosts the group header,
+// and continuation rows have zero height until the group is expanded.
+fn compact_tool_group_ranges(
+    groupable: impl IntoIterator<Item = bool>,
+) -> Vec<Option<Range<usize>>> {
+    let mut ranges = Vec::new();
+    let mut start = None;
+    for (index, eligible) in groupable.into_iter().enumerate() {
+        if eligible {
+            start.get_or_insert(index);
+            ranges.push(None);
+        } else {
+            if let Some(start) = start.take() {
+                ranges[start..index].fill(Some(start..index));
+            }
+            ranges.push(None);
+        }
+    }
+    if let Some(start) = start {
+        let end = ranges.len();
+        ranges[start..end].fill(Some(start..end));
+    }
+    ranges
+}
+
+fn compact_tool_preview(source: &str) -> String {
+    let source = source
+        .strip_prefix("```\n")
+        .and_then(|source| source.strip_suffix("\n```"))
+        .unwrap_or(source);
+    const MAX_PREVIEW_CHARS: usize = 160;
+    let mut preview = String::new();
+    let mut characters = 0;
+    for word in source.split_whitespace() {
+        let separator = (!preview.is_empty()).then_some(' ');
+        for character in separator.into_iter().chain(word.chars()) {
+            if characters == MAX_PREVIEW_CHARS {
+                preview.pop();
+                preview.push('…');
+                return preview;
+            }
+            preview.push(character);
+            characters += 1;
+        }
+    }
+    if preview.is_empty() {
+        "Tool call".into()
+    } else {
+        preview
+    }
+}
+
+fn compact_tool_is_active(status: ToolCallStatus) -> bool {
+    matches!(
+        status,
+        ToolCallStatus::Pending | ToolCallStatus::InProgress | ToolCallStatus::Paused
+    )
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CompactToolSummary {
+    latest_active: Option<usize>,
+    active_count: usize,
+    failed_count: usize,
+}
+
+fn compact_tool_summary(
+    statuses: impl IntoIterator<Item = (ToolCallStatus, bool)>,
+) -> CompactToolSummary {
+    let mut summary = CompactToolSummary::default();
+    let mut latest_running = None;
+    for (index, (status, failed)) in statuses.into_iter().enumerate() {
+        if compact_tool_is_active(status) {
+            summary.active_count += 1;
+            summary.latest_active = Some(index);
+            if status == ToolCallStatus::InProgress {
+                latest_running = Some(index);
+            }
+        }
+        if failed {
+            summary.failed_count += 1;
+        }
+    }
+    summary.latest_active = latest_running.or(summary.latest_active);
+    summary
+}
+
 impl ThreadView {
+    fn update_compact_tool_groups(&mut self, cx: &Context<Self>) {
+        let thread = self.thread.read(cx);
+        // Search uses the original rows so all matches retain their original
+        // list indices, and so highlighted markdown is visible.
+        let groups = if AgentSettings::get_global(cx).compact_tool_calls
+            && !self.thread_search_visible
+        {
+            let permission_tools: HashSet<_> = thread
+                .pending_permission_requests()
+                .filter_map(|request| {
+                    Self::permission_tool_call(thread, request.generic_request()?)
+                })
+                .map(|(_, tool)| tool.id.clone())
+                .collect();
+            compact_tool_group_ranges(thread.entries().iter().map(|entry| {
+                matches!(entry, AgentThreadEntry::ToolCall(tool)
+                    if tool.status() != ToolCallStatus::WaitingForConfirmation
+                    && tool.authorization_id().is_none()
+                    && !permission_tools.contains(&tool.id)
+                    && tool.sandbox_not_applied.is_none()
+                    && !tool.is_subagent()
+                    && !tool.content().iter().any(|content| matches!(content, ToolCallContent::SessionReference(_))))
+            }))
+        } else {
+            Vec::new()
+        };
+        if groups != self.compact_tool_groups {
+            // Group membership can change when a new tool is appended or a
+            // confirmation arrives. Invalidate cached heights without splicing.
+            let last = groups
+                .len()
+                .max(self.compact_tool_groups.len())
+                .min(self.list_state.item_count());
+            let changed = |index| {
+                groups.get(index).and_then(Option::as_ref)
+                    != self.compact_tool_groups.get(index).and_then(Option::as_ref)
+            };
+            if let Some(start) = (0..last).find(|&index| changed(index)) {
+                if let Some(end) = (start..last).rfind(|&index| changed(index)) {
+                    self.list_state.remeasure_items(start..end + 1);
+                }
+            }
+            self.compact_tool_groups = groups;
+        }
+    }
+
+    fn compact_tool_failed(tool_call: &ToolCall, cx: &App) -> bool {
+        matches!(
+            tool_call.status(),
+            ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled
+        ) || tool_call.terminals().any(|terminal| {
+            terminal.read(cx).output().is_some_and(|output| {
+                output.exit_status.exit_code.is_some_and(|code| code != 0)
+                    || output.exit_status.signal.is_some()
+            })
+        })
+    }
+
+    fn render_compact_tool_status(tool: &ToolCall, cx: &Context<Self>) -> AnyElement {
+        if Self::compact_tool_failed(tool, cx) {
+            Icon::new(IconName::Close)
+                .color(Color::Error)
+                .size(IconSize::Small)
+                .into_any_element()
+        } else {
+            match tool.status() {
+                ToolCallStatus::InProgress => SpinnerLabel::new()
+                    .size(LabelSize::Small)
+                    .into_any_element(),
+                ToolCallStatus::Paused => Icon::new(IconName::DebugPause)
+                    .color(Color::Muted)
+                    .size(IconSize::Small)
+                    .into_any_element(),
+                ToolCallStatus::Pending => Icon::new(IconName::Circle)
+                    .color(Color::Muted)
+                    .size(IconSize::Small)
+                    .into_any_element(),
+                _ => Icon::new(IconName::Check)
+                    .color(Color::Success)
+                    .size(IconSize::Small)
+                    .into_any_element(),
+            }
+        }
+    }
+
+    fn render_compact_tool_group_entry(
+        &self,
+        entry_ix: usize,
+        group: &Range<usize>,
+        tool: &ToolCall,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let thread = self.thread.read(cx);
+        let Some(AgentThreadEntry::ToolCall(anchor)) = thread.entries().get(group.start) else {
+            return Empty.into_any_element();
+        };
+        let expanded = self.expanded_compact_tool_groups.contains(&anchor.id);
+        let is_header = entry_ix == group.start;
+        if !expanded && !is_header {
+            return Empty.into_any_element();
+        }
+        let header = is_header.then(|| {
+            let tools = thread
+                .entries()
+                .get(group.clone())
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|entry| {
+                    if let AgentThreadEntry::ToolCall(tool) = entry {
+                        Some(tool)
+                    } else {
+                        None
+                    }
+                })
+                .collect::<Vec<_>>();
+            let summary = compact_tool_summary(
+                tools
+                    .iter()
+                    .map(|tool| (tool.status(), Self::compact_tool_failed(tool, cx))),
+            );
+            let latest = summary
+                .latest_active
+                .and_then(|index| tools.get(index).copied());
+            let label = if let Some(tool) = latest {
+                compact_tool_preview(tool.label.read(cx).source())
+            } else {
+                format!(
+                    "{} tool{} called",
+                    group.len(),
+                    if group.len() == 1 { "" } else { "s" }
+                )
+            };
+            let anchor_id = anchor.id.clone();
+            let range = group.clone();
+            h_flex()
+                .id(SharedString::from(format!(
+                    "compact-tool-group-{}",
+                    anchor.id.0
+                )))
+                .debug_selector(|| format!("compact-tool-group-{}", group.start))
+                .mx_5()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .hover(|style| style.bg(cx.theme().colors().element_hover))
+                .child(
+                    Icon::new(if expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+                )
+                .child(latest.map_or_else(
+                    || {
+                        Icon::new(IconName::ToolHammer)
+                            .size(IconSize::Small)
+                            .color(Color::Muted)
+                            .into_any_element()
+                    },
+                    |tool| Self::render_compact_tool_status(tool, cx),
+                ))
+                .child(
+                    div().min_w_0().flex_1().child(
+                        Label::new(label)
+                            .size(LabelSize::Small)
+                            .single_line()
+                            .truncate(),
+                    ),
+                )
+                .when(summary.active_count > 1, |this| {
+                    this.child(
+                        Label::new(format!("+{} active", summary.active_count - 1))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted),
+                    )
+                })
+                .when(summary.failed_count > 0, |this| {
+                    this.child(
+                        Label::new(format!("{} failed", summary.failed_count))
+                            .size(LabelSize::Small)
+                            .color(Color::Error),
+                    )
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !this.expanded_compact_tool_groups.remove(&anchor_id) {
+                        this.expanded_compact_tool_groups.insert(anchor_id.clone());
+                        if this.list_state.is_following_tail() {
+                            this.list_state.pause_following_tail();
+                        }
+                    }
+                    this.list_state.remeasure_items(range.clone());
+                    cx.notify();
+                }))
+        });
+        let row = expanded.then(|| {
+            let detailed = self.expanded_compact_tool_details.contains(&tool.id);
+            let id = tool.id.clone();
+            let title = compact_tool_preview(tool.label.read(cx).source());
+            let elapsed = tool.terminals().next().map(|terminal| {
+                let terminal = terminal.read(cx);
+                terminal.output().map_or_else(
+                    || terminal.started_at().elapsed(),
+                    |output| output.ended_at.duration_since(terminal.started_at()),
+                )
+            });
+            v_flex()
+                .child(
+                    h_flex()
+                        .id(SharedString::from(format!(
+                            "compact-tool-detail-{}",
+                            tool.id.0
+                        )))
+                        .debug_selector(|| format!("compact-tool-detail-{entry_ix}"))
+                        .mx_5()
+                        .pl_4()
+                        .pr_2()
+                        .py_0p5()
+                        .gap_2()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .hover(|style| style.bg(cx.theme().colors().element_hover))
+                        .child(
+                            Icon::new(if detailed {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                        )
+                        .child(Self::render_compact_tool_status(tool, cx))
+                        .child(
+                            div().min_w_0().flex_1().child(
+                                Label::new(title)
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .single_line()
+                                    .truncate(),
+                            ),
+                        )
+                        .when_some(elapsed, |this, elapsed| {
+                            this.child(
+                                Label::new(format!("{:.1}s", elapsed.as_secs_f32()))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.expanded_compact_tool_details.remove(&id) {
+                                this.expanded_compact_tool_details.insert(id.clone());
+                            }
+                            this.list_state.remeasure_items(entry_ix..entry_ix + 1);
+                            cx.notify();
+                        })),
+                )
+                .when(detailed, |this| {
+                    this.child(self.render_any_tool_call(
+                        thread.session_id(),
+                        entry_ix,
+                        tool,
+                        &self.focus_handle(cx),
+                        ToolCallLayout::Compact,
+                        window,
+                        cx,
+                    ))
+                })
+        });
+        v_flex()
+            .children(header)
+            .children(row)
+            .when_some(
+                self.entry_view_state
+                    .read(cx)
+                    .entry(entry_ix)
+                    .and_then(|entry| entry.focus_handle(cx)),
+                |this, handle| this.track_focus(&handle),
+            )
+            .into_any_element()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn expand_compact_tool_call(&mut self, id: &acp_v2::ToolCallId, cx: &Context<Self>) {
+        self.update_compact_tool_groups(cx);
+        let thread = self.thread.read(cx);
+        let Some((index, _)) = thread.tool_call(id) else {
+            return;
+        };
+        let Some(Some(group)) = self.compact_tool_groups.get(index) else {
+            return;
+        };
+        let Some(AgentThreadEntry::ToolCall(anchor)) = thread.entries().get(group.start) else {
+            return;
+        };
+        self.expanded_compact_tool_groups.insert(anchor.id.clone());
+        self.expanded_compact_tool_details.insert(id.clone());
+        self.expanded_compact_tool_outputs.insert(id.clone());
+        self.list_state.remeasure_items(group.clone());
+    }
+
     fn render_entries(&mut self, cx: &mut Context<Self>) -> List {
+        self.update_compact_tool_groups(cx);
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let centered_container = move |content: AnyElement| {
             h_flex().w_full().justify_center().child(
@@ -7821,7 +8224,14 @@ impl ThreadView {
             cx.processor(move |this, index: usize, window, cx| {
                 let entries = this.thread.read(cx).entries();
                 if let Some(entry) = entries.get(index) {
-                    let rendered = this.render_entry(index, entries.len(), entry, window, cx);
+                    let rendered = this.render_entry(
+                        index,
+                        entries.len(),
+                        entry,
+                        this.compact_tool_groups.get(index).and_then(Option::as_ref),
+                        window,
+                        cx,
+                    );
                     centered_container(rendered.into_any_element()).into_any_element()
                 } else if this.generating_indicator_in_list {
                     let confirmation = this.thread.read(cx).is_waiting_for_confirmation()
@@ -7842,6 +8252,7 @@ impl ThreadView {
         entry_ix: usize,
         total_entries: usize,
         entry: &AgentThreadEntry,
+        compact_group: Option<&Range<usize>>,
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -8086,6 +8497,13 @@ impl ThreadView {
                         .into_any()
                 }
             }
+            AgentThreadEntry::ToolCall(tool_call) if compact_group.is_some() => compact_group
+                .map_or_else(
+                    || Empty.into_any(),
+                    |group| {
+                        self.render_compact_tool_group_entry(entry_ix, group, tool_call, window, cx)
+                    },
+                ),
             AgentThreadEntry::ToolCall(tool_call) => {
                 // A canceled tool call that produced visible output is still worth
                 // showing, but one that was canceled before producing anything just
@@ -9810,6 +10228,35 @@ impl ThreadView {
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
 
+    fn toggle_tool_output(
+        &mut self,
+        entry_ix: usize,
+        id: &acp_v2::ToolCallId,
+        layout: ToolCallLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if layout == ToolCallLayout::Compact {
+            let expanded = !self.expanded_compact_tool_outputs.remove(id);
+            if expanded {
+                self.expanded_compact_tool_outputs.insert(id.clone());
+            }
+            self.entry_view_state.update(cx, |state, _cx| {
+                if expanded {
+                    state.expand_tool_call(id.clone());
+                } else {
+                    state.collapse_tool_call(id);
+                }
+            });
+            self.list_state.remeasure_items(entry_ix..entry_ix + 1);
+        } else {
+            self.entry_view_state.update(cx, |state, _cx| {
+                state.toggle_tool_call_expansion(id);
+            });
+        }
+        self.materialize_tool_call_views(entry_ix, window, cx);
+    }
+
     fn render_terminal_tool_call(
         &self,
         active_session_id: &acp_v2::SessionId,
@@ -9873,18 +10320,25 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
+        let command_element = self
+            .render_collapsible_command(
+                header_group.clone(),
+                false,
+                tool_call.label.clone(),
+                window,
+                cx,
+            )
+            .when(layout == ToolCallLayout::Compact, |this| {
+                this.debug_selector(|| format!("compact-terminal-command-{entry_ix}"))
+            });
 
-        let is_expanded = self
-            .entry_view_state
-            .read(cx)
-            .is_tool_call_expanded(&tool_call.id);
+        let is_expanded = if layout == ToolCallLayout::Compact {
+            self.expanded_compact_tool_outputs.contains(&tool_call.id)
+        } else {
+            self.entry_view_state
+                .read(cx)
+                .is_tool_call_expanded(&tool_call.id)
+        };
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -9913,7 +10367,7 @@ impl ThreadView {
             .entry(entry_ix)
             .and_then(|entry| entry.terminal(terminal));
 
-        let is_standalone = layout == ToolCallLayout::Standalone;
+        let is_standalone = matches!(layout, ToolCallLayout::Standalone | ToolCallLayout::Compact);
         let has_content_below = (is_expanded && terminal_view.is_some()) || needs_confirmation;
 
         let header = TerminalToolHeader::new(
@@ -9923,15 +10377,13 @@ impl ThreadView {
             is_expanded,
         )
         .rounded_corners(is_standalone, is_standalone && !has_content_below)
+        .label_output_disclosure(layout == ToolCallLayout::Compact)
         .elapsed(time_elapsed)
         .running(!command_finished && !needs_confirmation)
         .on_toggle_expand(cx.listener({
             let id = tool_call.id.clone();
             move |this, _event, window, cx| {
-                this.entry_view_state.update(cx, |state, _cx| {
-                    state.toggle_tool_call_expansion(&id);
-                });
-                this.materialize_tool_call_views(entry_ix, window, cx);
+                this.toggle_tool_output(entry_ix, &id, layout, window, cx);
                 this.refresh_thread_search(window, cx);
                 cx.notify();
             }
@@ -9983,6 +10435,9 @@ impl ThreadView {
             };
 
             div()
+                .when(layout == ToolCallLayout::Compact, |this| {
+                    this.debug_selector(|| format!("compact-terminal-content-{entry_ix}"))
+                })
                 .border_t_1()
                 .when(tool_failed || command_failed, |card| card.border_dashed())
                 .border_color(border_color)
@@ -10000,14 +10455,17 @@ impl ThreadView {
         });
 
         v_flex()
-            .when(layout == ToolCallLayout::Standalone, |this| {
-                this.my_1p5()
-                    .mx_5()
-                    .border_1()
-                    .when(tool_failed || command_failed, |card| card.border_dashed())
-                    .border_color(border_color)
-                    .rounded_md()
-            })
+            .when(
+                matches!(layout, ToolCallLayout::Standalone | ToolCallLayout::Compact),
+                |this| {
+                    this.my_1p5()
+                        .mx_5()
+                        .border_1()
+                        .when(tool_failed || command_failed, |card| card.border_dashed())
+                        .border_color(border_color)
+                        .rounded_md()
+                },
+            )
             .overflow_hidden()
             .map(|this| {
                 // In the floating row, the header (which shows the full
@@ -10251,15 +10709,18 @@ impl ThreadView {
 
         let should_show_raw_input = !is_terminal_tool && !is_edit && !has_image_content;
 
+        let compact = layout == ToolCallLayout::Compact;
         let has_content = !tool_call.content().is_empty()
-            || (should_show_raw_input && tool_call.raw_input.is_some());
+            || (!compact && should_show_raw_input && tool_call.raw_input.is_some());
 
         let is_collapsible = has_content && !needs_confirmation;
-        let is_open = self
-            .entry_view_state
-            .read(cx)
-            .is_tool_call_content_visible(tool_call)
-            || generic_permissions.is_some();
+        let is_open = if compact {
+            self.expanded_compact_tool_outputs.contains(&tool_call.id)
+        } else {
+            self.entry_view_state
+                .read(cx)
+                .is_tool_call_content_visible(tool_call)
+        } || generic_permissions.is_some();
 
         let input_output_header = |label: SharedString| {
             Label::new(label)
@@ -10395,7 +10856,7 @@ impl ThreadView {
                 | ToolCallStatus::Completed
                 | ToolCallStatus::Failed
                 | ToolCallStatus::Canceled => v_flex()
-                    .when(should_show_raw_input, |this| {
+                    .when(should_show_raw_input && !compact, |this| {
                         this.mt_1p5().w_full().child(
                             v_flex()
                                 .ml(rems(0.4))
@@ -10461,9 +10922,13 @@ impl ThreadView {
                                                   _,
                                                   window,
                                                   cx: &mut Context<Self>| {
+                                                if compact {
+                                                    this.expanded_compact_tool_outputs.remove(&tool_call_id);
+                                                }
                                                 this.entry_view_state.update(cx, |state, _cx| {
                                                     state.collapse_tool_call(&tool_call_id);
                                                 });
+                                                this.list_state.remeasure_items(entry_ix..entry_ix + 1);
                                                 this.refresh_thread_search(window, cx);
                                                 cx.notify();
                                             }
@@ -10546,7 +11011,7 @@ impl ThreadView {
                                             h_flex()
                                                 .pr_0p5()
                                                 .gap_1()
-                                                .when(is_collapsible, |this| {
+                                                .when(is_collapsible && !compact, |this| {
                                                     this.child(
                                                         Disclosure::new(
                                                             ("expand-output", entry_ix),
@@ -10561,16 +11026,7 @@ impl ThreadView {
                                                                   _,
                                                                   window,
                                                                   cx: &mut Context<Self>| {
-                                                                this.entry_view_state.update(
-                                                                    cx,
-                                                                    |state, _cx| {
-                                                                        state
-                                                                            .toggle_tool_call_expansion(
-                                                                                &id,
-                                                                            );
-                                                                    },
-                                                                );
-                                                                this.materialize_tool_call_views(entry_ix, window, cx);
+                                                                this.toggle_tool_output(entry_ix, &id, layout, window, cx);
                                                                 this.refresh_thread_search(window, cx);
                                                                 cx.notify();
                                                             }
@@ -10699,6 +11155,35 @@ impl ThreadView {
                     )
                 }
             })
+            .when(compact && (!is_terminal_tool || tool_call.raw_input_markdown.is_some()), |this| {
+                this.child(
+                    v_flex()
+                        .debug_selector(|| format!("compact-tool-input-{entry_ix}"))
+                        .px_3()
+                        .py_1()
+                        .child(input_output_header("Input:".into()))
+                        .child(self.render_markdown(
+                            tool_call.raw_input_markdown.clone().unwrap_or_else(|| tool_call.label.clone()),
+                            MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
+                            cx,
+                        )),
+                )
+            })
+            .when(compact && is_collapsible, |this| {
+                let id = tool_call.id.clone();
+                this.child(
+                    div().debug_selector(|| format!("compact-tool-output-{entry_ix}")).child(
+                        Button::new("compact-tool-output", if is_open { "Hide Output" } else { "Show Output" })
+                            .label_size(LabelSize::Small)
+                            .full_width()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.toggle_tool_output(entry_ix, &id, layout, window, cx);
+                                this.refresh_thread_search(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+                )
+            })
             .children(tool_output_display);
 
         v_flex()
@@ -10717,16 +11202,19 @@ impl ThreadView {
                     this.my_1()
                 }
             })
-            .when(layout == ToolCallLayout::Standalone, |this| {
-                this.map(|this| {
-                    if has_location && !use_card_layout {
-                        this.ml_4()
-                    } else {
-                        this.ml_5()
-                    }
-                })
-                .mr_5()
-            })
+            .when(
+                matches!(layout, ToolCallLayout::Standalone | ToolCallLayout::Compact),
+                |this| {
+                    this.map(|this| {
+                        if has_location && !use_card_layout {
+                            this.ml_4()
+                        } else {
+                            this.ml_5()
+                        }
+                    })
+                    .mr_5()
+                },
+            )
             .map(|this| {
                 if layout == ToolCallLayout::Floating {
                     this.child(
@@ -13151,7 +13639,7 @@ impl ThreadView {
             .enumerate()
             .map(|(i, entry)| {
                 let actual_ix = start_ix + i;
-                subagent_view.render_entry(actual_ix, total_entries, entry, window, cx)
+                subagent_view.render_entry(actual_ix, total_entries, entry, None, window, cx)
             })
             .collect();
 
@@ -15248,6 +15736,67 @@ mod tests {
     use util::path;
     use util::paths::PathStyle;
     use workspace::MultiWorkspace;
+
+    #[test]
+    fn compact_tool_groups_preserve_entry_indices() {
+        let groupable = std::iter::repeat_n(true, 131).chain([false, true, true, false, true]);
+        let groups = compact_tool_group_ranges(groupable);
+        assert_eq!(groups.len(), 136);
+        assert!(groups[..131].iter().all(|group| group == &Some(0..131)));
+        assert_eq!(groups[131], None);
+        assert_eq!(groups[132..134], [Some(132..134), Some(132..134)]);
+        assert_eq!(groups[134], None);
+        assert_eq!(groups[135], Some(135..136));
+        assert_eq!(compact_tool_group_ranges([false, false]), vec![None, None]);
+        assert!(compact_tool_group_ranges([]).is_empty());
+    }
+
+    #[test]
+    fn compact_tool_summary_prioritizes_latest_running_and_reports_failures() {
+        use ToolCallStatus::*;
+        assert_eq!(
+            compact_tool_summary([
+                (InProgress, false),
+                (Failed, true),
+                (InProgress, false),
+                (Pending, false),
+                (Canceled, true),
+            ]),
+            CompactToolSummary {
+                latest_active: Some(2),
+                active_count: 3,
+                failed_count: 2,
+            }
+        );
+        assert_eq!(
+            compact_tool_summary([(Completed, false), (Failed, true)]),
+            CompactToolSummary {
+                latest_active: None,
+                active_count: 0,
+                failed_count: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn compact_tool_preview_is_one_line_and_unicode_safe() {
+        assert_eq!(
+            compact_tool_preview("```\nprintf hello\ncat file\n```"),
+            "printf hello cat file"
+        );
+        assert_eq!(compact_tool_preview("  \t\n"), "Tool call");
+        let preview = compact_tool_preview(&"🦀".repeat(200));
+        assert_eq!(preview.chars().count(), 160);
+        assert!(preview.ends_with('…'));
+        assert!(compact_tool_is_active(ToolCallStatus::InProgress));
+        assert!(compact_tool_is_active(ToolCallStatus::Pending));
+        assert!(compact_tool_is_active(ToolCallStatus::Paused));
+        assert!(!compact_tool_is_active(ToolCallStatus::Completed));
+        assert!(!compact_tool_is_active(ToolCallStatus::Failed));
+        assert!(!compact_tool_is_active(
+            ToolCallStatus::WaitingForConfirmation
+        ));
+    }
 
     #[test]
     fn submission_preview_and_copy_separate_attachments_but_not_adjacent_text() {
