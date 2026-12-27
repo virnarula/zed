@@ -217,6 +217,11 @@ pub trait AgentConnection {
         false
     }
 
+    /// ACP does not advertise whether a fork honors a different working directory.
+    fn supports_fork_session_in_worktree(&self) -> bool {
+        false
+    }
+
     /// Forks at `cursor_id` or a position the agent chooses. Returns the new session ID
     /// for history replay, or the active thread if the agent cannot replay history.
     fn fork_session(
@@ -1475,6 +1480,10 @@ mod test_support {
 
         fn supports_fork_session(&self) -> bool {
             true
+        }
+
+        fn supports_fork_session_in_worktree(&self) -> bool {
+            self.supports_load_session
         }
 
         fn fork_session(

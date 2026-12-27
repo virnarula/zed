@@ -1668,6 +1668,14 @@ impl AgentConnection for AcpConnection {
         self.agent_capabilities.session_capabilities.fork.is_some()
     }
 
+    fn supports_fork_session_in_worktree(&self) -> bool {
+        // Codex ACP forwards the requested cwd to thread/fork. The destination
+        // panel must be able to load that session on a separate connection.
+        self.supports_fork_session()
+            && self.supports_load_session()
+            && self.telemetry_id.as_ref() == "@agentclientprotocol/codex-acp"
+    }
+
     fn fork_session(
         self: Rc<Self>,
         source: &Entity<AcpThread>,
@@ -9006,6 +9014,27 @@ exit 7
             .await
             .expect("connection completion cleanup");
         assert!(receiver.next().now_or_never().is_none());
+    }
+
+    #[gpui::test]
+    async fn v1_worktree_fork_requires_verified_agent_replay_and_fork(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut connection, _project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let connection = Rc::get_mut(&mut connection).expect("only owner");
+        connection.agent_capabilities.load_session = true;
+        connection.agent_capabilities.session_capabilities.fork =
+            Some(acp::SessionForkCapabilities::new());
+        assert!(connection.supports_fork_session());
+        assert!(!connection.supports_fork_session_in_worktree());
+        connection.telemetry_id = "@agentclientprotocol/codex-acp".into();
+        assert!(connection.supports_fork_session_in_worktree());
+        connection.agent_capabilities.load_session = false;
+        assert!(!connection.supports_fork_session_in_worktree());
+        connection.agent_capabilities.load_session = true;
+        connection.agent_capabilities.session_capabilities.fork = None;
+        assert!(!connection.supports_fork_session_in_worktree());
     }
 
     #[gpui::test]

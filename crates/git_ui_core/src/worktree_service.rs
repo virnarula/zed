@@ -755,6 +755,96 @@ pub fn create_worktree_workspace(
     )
 }
 
+/// Open a single local repository on a fresh branch at HEAD, without
+/// transferring the source workspace's files or activating the new tab.
+pub fn create_branch_worktree_workspace(
+    workspace: &mut Workspace,
+    repo: Entity<Repository>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::Context<Workspace>,
+) -> anyhow::Result<Task<anyhow::Result<Entity<Workspace>>>> {
+    anyhow::ensure!(
+        workspace.active_worktree_creation().label.is_none(),
+        "A worktree creation is already in progress"
+    );
+    let window_handle = window
+        .window_handle()
+        .downcast::<MultiWorkspace>()
+        .ok_or_else(|| anyhow!("No window available for workspace creation"))?;
+    let previous_state = workspace.capture_state_for_worktree_switch(window, None, cx);
+    let snapshot = repo.read(cx);
+    let branch_names = snapshot
+        .branch_list
+        .iter()
+        .map(|branch| branch.name())
+        .collect::<Vec<_>>();
+    let name = worktree_names::generate_worktree_name(&branch_names, &mut rand::rng())
+        .ok_or_else(|| anyhow!("Could not find an unused worktree name"))?;
+    let path = snapshot.path_for_new_linked_worktree(
+        &name,
+        &ProjectSettings::get_global(cx).git.worktree_directory,
+    )?;
+    let target = git::repository::CreateWorktreeTarget::NewBranch {
+        branch_name: name.clone(),
+        base_sha: None,
+    };
+    let creation = repo.update(cx, |repo, _| repo.create_worktree(target, path.clone()));
+    workspace.set_active_worktree_creation(Some(name.clone().into()), false, cx);
+    Ok(cx.spawn_in(window, async move |workspace, cx| {
+        // There is no multi-repo rollback here. In particular, a failed
+        // worktree add may mean that someone else owns the destination.
+        let result = async {
+            creation.await??;
+            crate::created_worktrees::record_created_worktree_for_repo(&repo, &path, None, cx)
+                .await;
+            let created = open_worktree_workspace(
+                vec![path.clone()],
+                Vec::new(),
+                Vec::new(),
+                false,
+                previous_state,
+                workspace.clone(),
+                Some(window_handle),
+                None,
+                WorktreeOperation::Create,
+                false,
+                cx,
+            )
+            .await
+            .map_err(|error| {
+                anyhow!(
+                    "Created branch {name} at {} but could not open its workspace: {error:#}",
+                    path.display()
+                )
+            })?;
+            let verified = created.read_with(cx, |workspace, cx| {
+                let project = workspace.project().read(cx);
+                project.default_path_list(cx) == util::path_list::PathList::new(&[&path])
+                    && project.repositories(cx).values().any(|candidate| {
+                        let candidate = candidate.read(cx);
+                        candidate.work_directory_abs_path.as_ref() == path
+                            && candidate.common_dir_abs_path == repo.read(cx).common_dir_abs_path
+                    })
+            });
+            anyhow::ensure!(
+                verified,
+                "Could not verify the new Git worktree at {}",
+                path.display()
+            );
+            Ok(created)
+        }
+        .await;
+        if result.is_err() {
+            workspace
+                .update(cx, |workspace, cx| {
+                    workspace.set_active_worktree_creation(None, false, cx);
+                })
+                .log_err();
+        }
+        result
+    }))
+}
+
 fn create_worktree_workspace_inner(
     workspace: &mut Workspace,
     action: &zed_actions::CreateWorktree,
