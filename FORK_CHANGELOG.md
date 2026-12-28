@@ -6,6 +6,15 @@ remote-tracking reference for stock Zed; do not develop on it.
 
 ## Feature record
 
+### Changed Fork Thread worktree contents
+
+The [original picker](https://github.com/virnarula/zed/commit/bbfcaa190c96e3b8aa69f9e860e47811a4f21d53) started a clean branch.
+The [saved-file revision](https://github.com/virnarula/zed/compare/bbfcaa190c...local/fork-thread-worktree)
+keeps **Same working tree** as the default. **New worktree** starts detached
+at the same commit with a copy of saved changes and non-ignored untracked
+files. Staging selections and unsaved edits stay in the source workspace.
+See [Forking a Thread](docs/src/ai/agent-panel.md#fork-thread) for usage and limits.
+
 ### Added: Quote in Chat
 
 - Implementation: `7b1953cc6b11de1019bae19ab07c5fe7f2908251`.

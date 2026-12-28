@@ -5695,6 +5695,10 @@ impl AgentPanel {
         );
         let project = thread.project().read(cx);
         anyhow::ensure!(
+            cfg!(any(target_os = "macos", target_os = "linux")),
+            "Copying a working tree requires macOS or Linux."
+        );
+        anyhow::ensure!(
             project.is_local() && !project.is_shared(),
             "New worktrees require a local, unshared project."
         );
@@ -5715,6 +5719,20 @@ impl AgentPanel {
             "Commit the repository's first change before forking."
         );
         Ok(repository.clone())
+    }
+
+    fn fork_worktree_detail(unsaved: bool) -> (String, Color) {
+        if unsaved {
+            (
+                "Unsaved edits stay here unless you save first. New worktree copies saved changes and non-ignored untracked files.".into(),
+                Color::Warning,
+            )
+        } else {
+            (
+                "New worktree copies saved changes and non-ignored untracked files.".into(),
+                Color::Muted,
+            )
+        }
     }
 
     fn fork_thread_menu(
@@ -5753,24 +5771,15 @@ impl AgentPanel {
             .separator();
         let (detail, color) = match repository {
             Err(reason) => (reason.to_string(), Color::Muted),
-            Ok(repo) => {
-                let dirty = repo.read(cx).status_summary().count > 0
-                    || thread
-                        .project()
-                        .read(cx)
-                        .buffer_store()
-                        .read(cx)
-                        .buffers()
-                        .any(|buffer| buffer.read(cx).is_dirty());
-                if dirty {
-                    ("The new branch starts at HEAD. Staged, unstaged, untracked and unsaved changes won’t be copied.".to_string(), Color::Warning)
-                } else {
-                    (
-                        "Keep working in the current files or start a local branch at the current commit (HEAD)."
-                            .to_string(),
-                        Color::Muted,
-                    )
-                }
+            Ok(_) => {
+                let unsaved = thread
+                    .project()
+                    .read(cx)
+                    .buffer_store()
+                    .read(cx)
+                    .buffers()
+                    .any(|buffer| buffer.read(cx).is_dirty());
+                Self::fork_worktree_detail(unsaved)
             }
         };
         menu.custom_entry(
@@ -5827,7 +5836,7 @@ impl AgentPanel {
                 ForkDestination::NewWorktree => {
                     let creation = workspace.update_in(cx, |workspace, window, cx| {
                         let repo = Self::fork_repository(source.read(cx), cx)?;
-                        git_ui_core::worktree_service::create_branch_worktree_workspace(
+                        git_ui_core::worktree_service::create_snapshot_worktree_workspace(
                             workspace, repo, window, cx,
                         )
                     })??;
@@ -9153,6 +9162,16 @@ mod tests {
         fork_menu
     }
 
+    #[test]
+    fn test_fork_thread_warns_only_about_unsaved_edits() {
+        let (saved, color) = AgentPanel::fork_worktree_detail(false);
+        assert!(saved.contains("non-ignored untracked files"));
+        assert!(matches!(color, Color::Muted));
+        let (unsaved, color) = AgentPanel::fork_worktree_detail(true);
+        assert!(unsaved.contains("Unsaved edits"));
+        assert!(matches!(color, Color::Warning));
+    }
+
     #[gpui::test]
     async fn test_fork_thread_menu_defaults_to_same_tree_and_cancels(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_visible_panel(cx).await;
@@ -9193,6 +9212,7 @@ mod tests {
         });
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[gpui::test]
     async fn test_fork_thread_in_new_worktree_keeps_session_paths_separate(
         cx: &mut TestAppContext,

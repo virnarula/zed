@@ -40,6 +40,9 @@ use util::rel_path::RelPath;
 use util::{ResultExt, paths};
 use uuid::Uuid;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod working_tree;
+
 pub use askpass::{AskPassDelegate, AskPassResult, AskPassSession};
 
 pub const REMOTE_CANCELLED_BY_USER: &str = "Operation cancelled by user";
@@ -289,6 +292,8 @@ pub enum CreateWorktreeTarget {
         /// The commit or ref to create the branch from. Uses `HEAD` when `None`.
         base_sha: Option<String>,
     },
+    /// Start detached at HEAD with the source's saved files and a clean index.
+    WorkingTree,
     /// Check out a commit or ref in detached HEAD state.
     Detached {
         /// The commit or ref to check out. Uses `HEAD` when `None`.
@@ -302,7 +307,7 @@ impl CreateWorktreeTarget {
             Self::ExistingBranch { branch_name } | Self::NewBranch { branch_name, .. } => {
                 Some(branch_name)
             }
-            Self::Detached { .. } => None,
+            Self::Detached { .. } | Self::WorkingTree => None,
         }
     }
 }
@@ -2375,6 +2380,15 @@ impl GitRepository for RealGitRepository {
         let mut args = vec![OsString::from("worktree"), OsString::from("add")];
 
         match &target {
+            CreateWorktreeTarget::WorkingTree => {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                return self
+                    .executor
+                    .spawn(working_tree::create(git, self.common_dir.clone(), path))
+                    .boxed();
+                #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+                return async { bail!("Working tree copies require macOS or Linux") }.boxed();
+            }
             CreateWorktreeTarget::ExistingBranch { branch_name } => {
                 args.push(OsString::from("--"));
                 args.push(OsString::from(path.as_os_str()));
@@ -7242,6 +7256,185 @@ mod tests {
         );
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn test_working_tree_fork_saved_contents_and_parent_index(cx: &mut TestAppContext) {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let root = temp.path().canonicalize().expect("canonical path");
+        let parent = root.join("source");
+        git_init_repo(&parent);
+        for name in [
+            "mixed",
+            "unstaged",
+            "delete",
+            "staged-delete",
+            "binary",
+            "run",
+        ] {
+            fs::write(parent.join(name), "initial").expect("base file");
+        }
+        fs::create_dir(parent.join("dir")).expect("tracked directory");
+        fs::write(parent.join("dir/secret"), "initial").expect("tracked file");
+        fs::write(parent.join(".gitignore"), ".env\nbuild/\n").expect("ignore rules");
+        git_command(&parent, ["add", "-A"]);
+        git_command(&parent, ["commit", "-m", "base"]);
+
+        fs::write(parent.join("mixed"), "staged").expect("stage");
+        fs::write(parent.join("new"), "added").expect("added");
+        fs::write(parent.join("new-only"), "staged addition").expect("added");
+        fs::remove_file(parent.join("staged-delete")).expect("deleted");
+        git_command(&parent, ["add", "-A"]);
+        fs::write(parent.join("mixed"), "saved").expect("mixed");
+        fs::write(parent.join("new"), "later").expect("modified addition");
+        fs::write(parent.join("unstaged"), "local").expect("unstaged");
+        fs::write(parent.join("binary"), [0, 255, 2, 3]).expect("binary");
+        fs::remove_file(parent.join("delete")).expect("deleted");
+        fs::set_permissions(parent.join("run"), fs::Permissions::from_mode(0o755)).expect("mode");
+        fs::write(parent.join(".env"), "secret").expect("ignored");
+        fs::create_dir(parent.join("build")).expect("ignored directory");
+        fs::write(parent.join("build/artifact"), "ignored").expect("ignored");
+        fs::create_dir(parent.join("notes")).expect("untracked directory");
+        fs::write(parent.join("notes/line\nbreak"), [0, 255, 8]).expect("untracked");
+        fs::write(parent.join("notes/empty"), "").expect("empty");
+        symlink("missing", parent.join("dangling")).expect("dangling link");
+        fs::remove_file(parent.join("dir/secret")).expect("removed file");
+        fs::remove_dir(parent.join("dir")).expect("removed directory");
+        symlink("build", parent.join("dir")).expect("replaced directory");
+        let before = git_command_output(&parent, ["status", "--porcelain"]);
+        let index = fs::read(parent.join(".git/index")).expect("index");
+        let head = git_command_output(&parent, ["rev-parse", "HEAD"]);
+        let repo = RealGitRepository::new(
+            &parent.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("repository");
+        let child = root.join("new worktree");
+        repo.create_worktree(CreateWorktreeTarget::WorkingTree, child.clone())
+            .await
+            .expect("snapshot");
+
+        assert_eq!(fs::read(parent.join(".git/index")).expect("index"), index);
+        assert_eq!(
+            git_command_output(&parent, ["status", "--porcelain"]),
+            before
+        );
+        assert_eq!(git_command_output(&parent, ["show", ":mixed"]), "staged");
+        assert_eq!(git_command_output(&parent, ["stash", "list"]), "");
+        assert_eq!(git_command_output(&child, ["rev-parse", "HEAD"]), head);
+        assert_eq!(git_command_output(&child, ["branch", "--show-current"]), "");
+        assert_eq!(
+            git_command_output(&child, ["diff", "--cached", "--name-only"]),
+            ""
+        );
+        assert_eq!(git_command_output(&parent, ["branch", "--list"]), "* main");
+        for name in [
+            "mixed",
+            "new",
+            "new-only",
+            "unstaged",
+            "binary",
+            "notes/line\nbreak",
+            "notes/empty",
+        ] {
+            assert_eq!(
+                fs::read(child.join(name)).expect("copy"),
+                fs::read(parent.join(name)).expect("source"),
+                "{name}"
+            );
+        }
+        for name in ["delete", "staged-delete", ".env", "build"] {
+            assert!(!child.join(name).exists(), "{name}");
+        }
+        assert_ne!(
+            fs::metadata(child.join("run"))
+                .expect("executable")
+                .permissions()
+                .mode()
+                & 0o100,
+            0
+        );
+        assert_eq!(
+            fs::read_link(child.join("dangling")).expect("link"),
+            Path::new("missing")
+        );
+        assert_eq!(
+            fs::read_link(child.join("dir")).expect("link"),
+            Path::new("build")
+        );
+        fs::write(child.join("mixed"), "independent").expect("edit fork");
+        assert_eq!(fs::read(parent.join("mixed")).expect("unchanged"), b"saved");
+
+        let linked =
+            RealGitRepository::new(&child.join(".git"), None, Some("git".into()), cx.executor())
+                .expect("linked repository");
+        let grandchild = root.join("second");
+        linked
+            .create_worktree(CreateWorktreeTarget::WorkingTree, grandchild.clone())
+            .await
+            .expect("fork a linked worktree");
+        assert_eq!(
+            fs::read(grandchild.join("mixed")).expect("copy"),
+            b"independent"
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn test_working_tree_fork_rejects_unsafe_destinations_and_special_files(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let root = temp.path().canonicalize().expect("canonical path");
+        let parent = root.join("source");
+        git_init_repo(&parent);
+        fs::write(parent.join("socket"), "regular").expect("tracked file");
+        git_command(&parent, ["add", "socket"]);
+        git_command(&parent, ["commit", "-m", "base"]);
+        let repo = RealGitRepository::new(
+            &parent.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("repository");
+        let existing = root.join("existing");
+        fs::create_dir(&existing).expect("existing directory");
+        fs::write(existing.join("keep"), "user edits").expect("existing file");
+        symlink(&existing, root.join("redirect")).expect("redirect");
+        for target in [
+            &existing,
+            &root.join("redirect/new"),
+            &parent.join("nested"),
+        ] {
+            assert!(
+                repo.create_worktree(CreateWorktreeTarget::WorkingTree, target.to_path_buf())
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!existing.join("new").exists());
+        assert_eq!(
+            fs::read(existing.join("keep")).expect("existing file"),
+            b"user edits"
+        );
+        fs::remove_file(parent.join("socket")).expect("replace tracked file");
+        let _socket = UnixListener::bind(parent.join("socket")).expect("socket");
+        let child = root.join("child");
+        assert!(
+            repo.create_worktree(CreateWorktreeTarget::WorkingTree, child.clone())
+                .await
+                .is_err()
+        );
+        assert!(!child.exists());
+        assert_eq!(repo.worktrees().await.expect("worktrees").len(), 1);
+    }
     #[gpui::test]
     async fn test_archive_checkpoint_round_trip(cx: &mut TestAppContext) {
         disable_git_global_config();

@@ -9563,6 +9563,9 @@ impl Repository {
                                 base_sha,
                             } => (Some(branch_name), base_sha, false),
                             CreateWorktreeTarget::Detached { base_sha } => (None, base_sha, false),
+                            CreateWorktreeTarget::WorkingTree => {
+                                anyhow::bail!("Copying a working tree requires a local project")
+                            }
                         };
 
                         client

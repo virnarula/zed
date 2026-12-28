@@ -125,6 +125,8 @@ pub fn worktree_create_targets(
 /// open files, agent panel draft) is inherited by the destination.
 enum WorktreeOperation {
     Create,
+    // Running setup tasks on a snapshot could overwrite the copied files.
+    Fork,
     Switch,
 }
 
@@ -755,9 +757,9 @@ pub fn create_worktree_workspace(
     )
 }
 
-/// Open a single local repository on a fresh branch at HEAD, without
-/// transferring the source workspace's files or activating the new tab.
-pub fn create_branch_worktree_workspace(
+/// Open a detached snapshot in the background so an agent can fork there
+/// before switching away from the source conversation.
+pub fn create_snapshot_worktree_workspace(
     workspace: &mut Workspace,
     repo: Entity<Repository>,
     window: &mut gpui::Window,
@@ -784,10 +786,7 @@ pub fn create_branch_worktree_workspace(
         &name,
         &ProjectSettings::get_global(cx).git.worktree_directory,
     )?;
-    let target = git::repository::CreateWorktreeTarget::NewBranch {
-        branch_name: name.clone(),
-        base_sha: None,
-    };
+    let target = git::repository::CreateWorktreeTarget::WorkingTree;
     let creation = repo.update(cx, |repo, _| repo.create_worktree(target, path.clone()));
     workspace.set_active_worktree_creation(Some(name.clone().into()), false, cx);
     Ok(cx.spawn_in(window, async move |workspace, cx| {
@@ -806,14 +805,14 @@ pub fn create_branch_worktree_workspace(
                 workspace.clone(),
                 Some(window_handle),
                 None,
-                WorktreeOperation::Create,
+                WorktreeOperation::Fork,
                 false,
                 cx,
             )
             .await
             .map_err(|error| {
                 anyhow!(
-                    "Created branch {name} at {} but could not open its workspace: {error:#}",
+                    "Created worktree {name} at {} but could not open its workspace: {error:#}",
                     path.display()
                 )
             })?;

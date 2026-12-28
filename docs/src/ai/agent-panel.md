@@ -45,6 +45,17 @@ From the "New Thread…" menu you can:
 
 You can also start a new thread from the [Threads Sidebar](./parallel-agents.md#threads-sidebar), scoped to a specific project — see [Running Multiple Threads](./parallel-agents.md#running-multiple-threads).
 
+### Forking a Thread {#fork-thread}
+
+For agents that support forking, open the Agent Panel’s **…** menu and choose **Fork Thread**. The fork gets its own conversation history, including the available turns from the original thread.
+
+- **Same working tree** is selected by default. Both threads edit the same files.
+- **New worktree** opens an independent checkout at the current commit with a detached HEAD. It copies the latest saved contents of tracked files, including additions and deletions, and untracked files that Git does not ignore. The new index starts at the commit, so staging selections stay with the original thread.
+
+Save any unsaved edits you want to include before forking. The fork leaves your original files, buffers and index alone. If the files change while Zed copies them, retry after the changes have settled. A failure after Git creates the checkout leaves it available for inspection.
+
+New worktrees for forks currently require Codex ACP with fork and session loading support on macOS or Linux. Open a single local, unshared repository at its root. Use the default [Git worktree folder](../reference/all-settings.md#git-worktree-directory) or another folder outside the source checkout. Sparse checkouts, unresolved conflicts, nested repositories and submodules are unsupported.
+
 ### Managing Multiple Threads {#multiple-threads}
 
 You can run multiple agent threads at once, each working independently with its own agent, context window, and conversation history. Open the Threads Sidebar with {#kb multi_workspace::ToggleWorkspaceSidebar} to see all your threads grouped by project. Click any thread to switch to it, or use the thread switcher ({#kb agents_sidebar::ToggleThreadSwitcher}) to cycle between recent threads without opening the sidebar.
