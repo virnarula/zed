@@ -5803,9 +5803,11 @@ impl AgentPanel {
                     .px_2()
                     .py_1()
                     .child(
-                        Label::new(detail.clone())
-                            .size(LabelSize::Small)
-                            .color(color),
+                        div().flex_1().min_w_0().child(
+                            Label::new(detail.clone())
+                                .size(LabelSize::Small)
+                                .color(color),
+                        ),
                     )
                     .into_any_element()
             },
