@@ -5722,17 +5722,15 @@ impl AgentPanel {
     }
 
     fn fork_worktree_detail(unsaved: bool) -> (String, Color) {
-        if unsaved {
-            (
-                "Unsaved edits stay here unless you save first. New worktree copies saved changes and non-ignored untracked files.".into(),
-                Color::Warning,
-            )
+        let color = if unsaved {
+            Color::Warning
         } else {
-            (
-                "New worktree copies saved changes and non-ignored untracked files.".into(),
-                Color::Muted,
-            )
-        }
+            Color::Muted
+        };
+        (
+            "New worktree includes your uncommitted changes.".into(),
+            color,
+        )
     }
 
     fn fork_thread_menu(
@@ -9163,12 +9161,12 @@ mod tests {
     }
 
     #[test]
-    fn test_fork_thread_warns_only_about_unsaved_edits() {
+    fn test_fork_thread_picker_uses_the_same_sentence_with_unsaved_edits() {
         let (saved, color) = AgentPanel::fork_worktree_detail(false);
-        assert!(saved.contains("non-ignored untracked files"));
+        assert_eq!(saved, "New worktree includes your uncommitted changes.");
         assert!(matches!(color, Color::Muted));
         let (unsaved, color) = AgentPanel::fork_worktree_detail(true);
-        assert!(unsaved.contains("Unsaved edits"));
+        assert_eq!(unsaved, saved);
         assert!(matches!(color, Color::Warning));
     }
 
