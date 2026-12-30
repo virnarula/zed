@@ -1473,7 +1473,7 @@ impl ConversationView {
                     match existing_session {
                         None => connection.new_session(project, work_dirs, cx),
                         Some(ExistingSession::Active(thread)) => {
-                            history_unavailable = true;
+                            history_unavailable = !connection.supports_load_session();
                             Task::ready(Ok(thread))
                         }
                         Some(ExistingSession::ById(id)) if connection.supports_load_session() => {

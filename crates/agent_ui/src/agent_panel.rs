@@ -70,7 +70,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -1200,6 +1200,12 @@ impl From<AgentThread> for BaseView {
             conversation_view: thread.conversation_view,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum ForkDestination {
+    SameWorkingTree,
+    NewWorktree,
 }
 
 enum VisibleSurface<'a> {
@@ -5679,7 +5685,143 @@ impl AgentPanel {
         }
     }
 
-    fn fork_thread(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn fork_repository(
+        thread: &AcpThread,
+        cx: &App,
+    ) -> Result<Entity<project::git_store::Repository>> {
+        anyhow::ensure!(
+            thread.connection().supports_fork_session_in_worktree(),
+            "This agent has no verified support for forking into a different directory."
+        );
+        let project = thread.project().read(cx);
+        anyhow::ensure!(
+            cfg!(any(target_os = "macos", target_os = "linux")),
+            "Copying a working tree requires macOS or Linux."
+        );
+        anyhow::ensure!(
+            project.is_local() && !project.is_shared(),
+            "New worktrees require a local, unshared project."
+        );
+        let repository = project
+            .repositories(cx)
+            .values()
+            .exactly_one()
+            .map_err(|_| anyhow!("Open a single Git repository to create a worktree."))?;
+        let repo = repository.read(cx);
+        let root = PathList::new(&[repo.work_directory_abs_path.as_ref()]);
+        anyhow::ensure!(
+            project.worktree_paths(cx).folder_path_list() == &root
+                && thread.work_dirs().is_none_or(|dirs| dirs == &root),
+            "Open the repository root as the only project folder."
+        );
+        anyhow::ensure!(
+            repo.head_commit.is_some(),
+            "Commit the repository's first change before forking."
+        );
+        Ok(repository.clone())
+    }
+
+    fn fork_worktree_detail(unsaved: bool) -> (String, Color) {
+        let color = if unsaved {
+            Color::Warning
+        } else {
+            Color::Muted
+        };
+        (
+            "New worktree includes your uncommitted changes.".into(),
+            color,
+        )
+    }
+
+    fn fork_thread_menu(
+        menu: ContextMenu,
+        panel: WeakEntity<Self>,
+        thread: &Entity<AcpThread>,
+        cx: &App,
+    ) -> ContextMenu {
+        let thread = thread.read(cx);
+        let repository = Self::fork_repository(thread, cx);
+        let menu = menu
+            .toggleable_entry("Same working tree", true, IconPosition::End, None, {
+                let panel = panel.clone();
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.fork_thread(ForkDestination::SameWorkingTree, window, cx)
+                        })
+                        .log_err();
+                }
+            })
+            .toggleable_entry_disabled_when(
+                "New worktree",
+                false,
+                repository.is_err(),
+                IconPosition::End,
+                None,
+                move |window, cx| {
+                    panel
+                        .update(cx, |panel, cx| {
+                            panel.fork_thread(ForkDestination::NewWorktree, window, cx)
+                        })
+                        .log_err();
+                },
+            )
+            .separator();
+        let (detail, color) = match repository {
+            Err(reason) => (reason.to_string(), Color::Muted),
+            Ok(_) => {
+                let unsaved = thread
+                    .project()
+                    .read(cx)
+                    .buffer_store()
+                    .read(cx)
+                    .buffers()
+                    .any(|buffer| buffer.read(cx).is_dirty());
+                Self::fork_worktree_detail(unsaved)
+            }
+        };
+        menu.custom_entry(
+            move |_, _| {
+                h_flex()
+                    .gap_1()
+                    .when(matches!(color, Color::Warning), |row| {
+                        let help = "Save unsaved edits to include them in the new worktree";
+                        row.child(
+                            div()
+                                .id("fork-unsaved-edits")
+                                .role(gpui::Role::Group)
+                                .aria_label(help)
+                                .tooltip(Tooltip::text(help))
+                                .child(
+                                    Icon::new(IconName::Warning)
+                                        .size(IconSize::Small)
+                                        .color(color),
+                                ),
+                        )
+                    })
+                    .w_64()
+                    .px_2()
+                    .py_1()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Label::new(detail.clone())
+                                .size(LabelSize::Small)
+                                .color(color),
+                        ),
+                    )
+                    .into_any_element()
+            },
+            |_, _| {},
+        )
+        .selectable(false)
+    }
+
+    fn fork_thread(
+        &mut self,
+        destination: ForkDestination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(conversation_view) = self.active_conversation_view() else {
             return;
         };
@@ -5690,21 +5832,130 @@ impl AgentPanel {
         let agent = conversation_view.agent_key().clone();
         let thread = source.read(cx);
         let connection = thread.connection().clone();
+        if !connection.supports_fork_session() {
+            return;
+        }
         let cursor_id = thread.fork_cursor_at_end();
         let title = thread.title();
-        let work_dirs = thread
-            .work_dirs()
-            .cloned()
-            .unwrap_or_else(|| self.project.read(cx).default_path_list(cx));
-        let fork = connection.fork_session(&source, cursor_id, work_dirs.clone(), cx);
+        if matches!(destination, ForkDestination::SameWorkingTree) {
+            let project = thread.project().clone();
+            let work_dirs = thread
+                .work_dirs()
+                .cloned()
+                .unwrap_or_else(|| project.read(cx).default_path_list(cx));
+            let fork = connection.fork_session(&source, cursor_id, project, work_dirs.clone(), cx);
+            cx.spawn_in(window, async move |panel, cx| {
+                let session = fork.await?;
+                panel.update_in(cx, |panel, window, cx| {
+                    panel.open_existing_session(agent, session, Some(work_dirs), title, window, cx);
+                })
+            })
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+            return;
+        }
+
         let workspace = self.workspace.clone();
-        cx.spawn_in(window, async move |this, cx| match fork.await {
-            Ok(session) => this.update_in(cx, |this, window, cx| {
-                this.open_existing_session(agent, session, Some(work_dirs), title, window, cx);
-            }),
-            Err(error) => workspace.update(cx, |workspace, cx| workspace.show_error(error, cx)),
+        cx.spawn_in(window, async move |_, cx| {
+            // Each panel follows its own project's worktree changes. Opening
+            // both sessions in the same panel would rewrite the fork's paths.
+            let creation = workspace.update_in(cx, |workspace, window, cx| {
+                let repo = Self::fork_repository(source.read(cx), cx)?;
+                git_ui_core::worktree_service::create_snapshot_worktree_workspace(
+                    workspace, repo, window, cx,
+                )
+            })??;
+            let (target, path) = creation.await?;
+            Self::open_worktree_fork(target, agent, source, cursor_id, title, cx)
+                .await
+                .map_err(|error| anyhow!("{error:#}. Kept the new worktree at {}.", path.display()))
         })
-        .detach_and_log_err(cx);
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
+    async fn open_worktree_fork(
+        target: Entity<Workspace>,
+        agent: Agent,
+        source: Entity<AcpThread>,
+        cursor_id: Option<acp_v2::CursorId>,
+        title: Option<SharedString>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        let (target_panel, project, work_dirs) = target.read_with(cx, |workspace, cx| {
+            let panel = workspace
+                .panel::<AgentPanel>(cx)
+                .context("The new worktree has no Agent Panel")?;
+            let project = workspace.project().clone();
+            let dirs = project.read(cx).default_path_list(cx);
+            anyhow::ensure!(
+                dirs.paths().len() == 1
+                    && dirs != source.read(cx).project().read(cx).default_path_list(cx),
+                "Could not verify the new worktree directory"
+            );
+            anyhow::Ok((panel, project, dirs))
+        })?;
+        // Codex opens the fork for writing immediately. Fork and replay on
+        // the same connection before switching away from the parent.
+        let connect = target_panel.update(cx, |panel, cx| {
+            let server = agent.server(panel.fs.clone(), panel.thread_store.clone());
+            panel.connection_store.update(cx, |store, cx| {
+                store
+                    .request_connection(agent.clone(), server, cx)
+                    .read(cx)
+                    .wait_for_connection()
+            })
+        });
+        let connection = connect
+            .await
+            .context("Could not start the agent in the new worktree")?
+            .connection;
+        anyhow::ensure!(
+            connection.supports_fork_session_in_worktree(),
+            "The agent in the new workspace cannot fork into another directory"
+        );
+        let fork = cx.update(|_, cx| {
+            connection.clone().fork_session(
+                &source,
+                cursor_id,
+                project.clone(),
+                work_dirs.clone(),
+                cx,
+            )
+        })?;
+        let session = fork.await.context("Could not fork the thread")?;
+        let ExistingSession::ById(id) = session else {
+            anyhow::bail!("The agent did not return a reloadable session");
+        };
+        anyhow::ensure!(
+            source.read_with(cx, |source, _| source.session_id() != &id),
+            "The agent did not return an independent session"
+        );
+        let replay = cx.update(|_, cx| {
+            connection.load_session(id, project, work_dirs.clone(), title.clone(), cx)
+        })?;
+        let thread = replay.await.context("Could not replay the forked thread")?;
+        let window_handle = cx
+            .window_handle()
+            .downcast::<MultiWorkspace>()
+            .context("Could not activate the fork because the workspace window is unavailable")?;
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.retain_active_workspace(cx);
+                multi_workspace.activate(target.clone(), None, window, cx);
+                target.update(cx, |workspace, cx| {
+                    workspace.focus_panel::<AgentPanel>(window, cx)
+                });
+                target_panel.update(cx, |panel, cx| {
+                    panel.open_existing_session(
+                        agent,
+                        ExistingSession::Active(thread),
+                        Some(work_dirs),
+                        title,
+                        window,
+                        cx,
+                    );
+                });
+            })
+            .context("Could not activate the forked thread")
     }
 
     fn render_panel_options_menu(
@@ -5743,13 +5994,10 @@ impl AgentPanel {
             conversation_view.read(cx).has_user_submitted_prompt(cx)
         });
 
-        let can_fork_thread = cx.has_flag::<AcpBetaFeatureFlag>()
-            && conversation_view.as_ref().is_some_and(|conversation_view| {
-                conversation_view
-                    .read(cx)
-                    .root_thread(cx)
-                    .is_some_and(|thread| thread.read(cx).connection().supports_fork_session())
-            });
+        let fork_source = conversation_view
+            .as_ref()
+            .and_then(|view| view.read(cx).root_thread(cx))
+            .filter(|thread| thread.read(cx).connection().supports_fork_session());
         let agent_panel = cx.weak_entity();
 
         let has_auth_methods = match &self.base_view {
@@ -5827,14 +6075,15 @@ impl AgentPanel {
                                     });
                                 }
 
-                                if can_fork_thread {
+                                if let Some(source) = fork_source.clone() {
                                     let agent_panel = agent_panel.clone();
-                                    menu = menu.entry("Fork Thread", None, move |window, cx| {
-                                        agent_panel
-                                            .update(cx, |agent_panel, cx| {
-                                                agent_panel.fork_thread(window, cx)
-                                            })
-                                            .log_err();
+                                    menu = menu.submenu("Fork Thread", move |menu, _, cx| {
+                                        Self::fork_thread_menu(
+                                            menu,
+                                            agent_panel.clone(),
+                                            &source,
+                                            cx,
+                                        )
                                     });
                                 }
 
@@ -8933,6 +9182,271 @@ mod tests {
         (session_id, thread_id)
     }
 
+    fn open_fork_menu(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<ContextMenu> {
+        let menus = Rc::new(std::cell::RefCell::new(Vec::new()));
+        let _observer = cx.update(|_, cx| {
+            let menus = menus.clone();
+            cx.observe_new(move |_: &mut ContextMenu, _, cx| {
+                menus.borrow_mut().push(cx.entity());
+            })
+        });
+        panel.update_in(cx, |panel, window, cx| {
+            panel.toggle_options_menu(&ToggleOptionsMenu, window, cx);
+        });
+        cx.run_until_parked();
+        let options = menus.borrow_mut().pop().expect("options menu");
+        options.update_in(cx, |menu, window, cx| {
+            menu.select_first(&menu::SelectFirst, window, cx);
+            menu.select_next(&menu::SelectNext, window, cx);
+            menu.select_submenu_child(&menu::SelectChild, window, cx);
+        });
+        cx.run_until_parked();
+        let fork_menu = menus.borrow_mut().pop().expect("fork submenu");
+        fork_menu.read_with(cx, |menu, _| assert_eq!(menu.selected_index(), Some(0)));
+        fork_menu
+    }
+
+    #[test]
+    fn test_fork_thread_picker_uses_the_same_sentence_with_unsaved_edits() {
+        let (saved, color) = AgentPanel::fork_worktree_detail(false);
+        assert_eq!(saved, "New worktree includes your uncommitted changes.");
+        assert!(matches!(color, Color::Muted));
+        let (unsaved, color) = AgentPanel::fork_worktree_detail(true);
+        assert_eq!(unsaved, saved);
+        assert!(matches!(color, Color::Warning));
+    }
+
+    #[gpui::test]
+    async fn test_fork_thread_menu_defaults_to_same_tree_and_cancels(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_visible_panel(cx).await;
+        let connection = StubAgentConnection::new();
+        let (source_id, _) =
+            open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
+        let menu = open_fork_menu(&panel, &mut cx);
+        menu.update_in(&mut cx, |menu, window, cx| {
+            menu.select_next(&menu::SelectNext, window, cx);
+            assert_eq!(
+                menu.selected_index(),
+                Some(0),
+                "unavailable worktree must be skipped"
+            );
+            menu.cancel(&menu::Cancel, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(connection.fork_session_calls().is_empty());
+        assert_eq!(active_session_id(&panel, &cx), source_id);
+        panel.update(&mut cx, |panel, cx| panel.agent_panel_menu_handle.hide(cx));
+
+        open_fork_menu(&panel, &mut cx).update_in(&mut cx, |menu, window, cx| {
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            connection.fork_session_calls(),
+            vec![(source_id.clone(), None)]
+        );
+        panel.read_with(&cx, |panel, cx| {
+            let view = panel.active_thread_view(cx).expect("fork");
+            let thread = view.read(cx).thread.read(cx);
+            assert_eq!(thread.session_id(), &format!("{source_id}-fork").into());
+            assert_eq!(
+                thread.work_dirs(),
+                Some(&panel.project.read(cx).default_path_list(cx))
+            );
+        });
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn test_fork_thread_in_new_worktree_keeps_session_paths_separate(
+        cx: &mut TestAppContext,
+    ) {
+        exercise_worktree_fork(None, cx).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn test_fork_thread_reports_checkout_on_destination_startup_failure(
+        cx: &mut TestAppContext,
+    ) {
+        exercise_worktree_fork(Some(ForkFailure::Startup), cx).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
+    async fn test_fork_thread_reports_checkout_on_replay_failure(cx: &mut TestAppContext) {
+        exercise_worktree_fork(Some(ForkFailure::Replay), cx).await;
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[derive(Clone, Copy)]
+    enum ForkFailure {
+        Startup,
+        Replay,
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    async fn exercise_worktree_fork(failure: Option<ForkFailure>, cx: &mut TestAppContext) {
+        use workspace::notifications::simple_message_notification::MessageNotification;
+
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree("/project", json!({".git": {}, "file": "local edits"}))
+            .await;
+        fs.set_branch_name(Path::new("/project/.git"), Some("main"));
+        fs.set_head_for_repo(
+            Path::new("/project/.git"),
+            &[("file", "clean".into())],
+            "abc123",
+        );
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        project
+            .update(cx, |project, cx| project.git_scans_complete(cx))
+            .await;
+        let (multi, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let source_workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        let panel = source_workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            workspace.focus_panel::<AgentPanel>(window, cx);
+            panel
+        });
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        let destination = StubAgentConnection::new().with_supports_load_session(true);
+        if matches!(failure, Some(ForkFailure::Replay)) {
+            destination.set_next_load_error(anyhow!("test replay failure"));
+        }
+        let server = Rc::new(
+            crate::test_support::StubAgentServer::new(destination.clone())
+                .with_connection_agent_id(),
+        );
+        let checkout = Rc::new(std::cell::RefCell::new(None));
+        cx.update(|_, cx| {
+            let checkout = checkout.clone();
+            cx.observe_new(move |workspace: &mut Workspace, window, cx| {
+                let window = window.expect("new workspace window");
+                let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+                checkout.replace(Some(workspace.project().clone()));
+                // Without a registered test server, the second connection
+                // attempts to start an unavailable custom agent.
+                if !matches!(failure, Some(ForkFailure::Startup)) {
+                    panel
+                        .read(cx)
+                        .connection_store()
+                        .clone()
+                        .update(cx, |store, cx| {
+                            store.request_connection(
+                                Agent::Custom {
+                                    id: server.agent_id(),
+                                },
+                                server.clone(),
+                                cx,
+                            );
+                        });
+                }
+                workspace.add_panel(panel, window, cx);
+            })
+            .detach();
+        });
+        open_thread_with_custom_connection(&panel, connection.clone(), cx);
+        connection.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("source reply".into()),
+        )]);
+        send_message(&panel, cx);
+        let source_id = active_session_id(&panel, cx);
+        open_fork_menu(&panel, cx).update_in(cx, |menu, window, cx| {
+            menu.select_next(&menu::SelectNext, window, cx);
+            assert_eq!(menu.selected_index(), Some(1));
+            menu.confirm(&menu::Confirm, window, cx);
+        });
+        cx.run_until_parked();
+        let fork_workspace = multi.read_with(cx, |multi, _| multi.workspace().clone());
+        if let Some(failure) = failure {
+            assert_eq!(fork_workspace, source_workspace);
+            assert_eq!(active_session_id(&panel, cx), source_id);
+            assert!(connection.fork_session_calls().is_empty());
+            let phase = match failure {
+                ForkFailure::Startup => {
+                    assert!(destination.fork_session_calls().is_empty());
+                    "Could not start the agent"
+                }
+                ForkFailure::Replay => {
+                    assert_eq!(destination.fork_session_calls(), vec![(source_id, None)]);
+                    "Could not replay the forked thread"
+                }
+            };
+            source_workspace.read_with(cx, |workspace, cx| {
+                let project = checkout.borrow();
+                let dirs = project
+                    .as_ref()
+                    .expect("created project")
+                    .read(cx)
+                    .default_path_list(cx);
+                let path = dirs.paths().first().expect("checkout path");
+                assert_ne!(path.as_path(), Path::new("/project"));
+                let retained = format!("Kept the new worktree at {}", path.display());
+                assert!(
+                    workspace.notification_views().into_iter().any(|view| {
+                        view.downcast::<MessageNotification>().is_ok_and(|message| {
+                            message.read(cx).copied_text().is_some_and(|text| {
+                                text.contains(phase) && text.contains(&retained)
+                            })
+                        })
+                    }),
+                    "expected {phase} and {retained}"
+                );
+            });
+            return;
+        }
+        assert_ne!(fork_workspace, source_workspace);
+        let fork_panel = fork_workspace
+            .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
+            .expect("fork panel");
+        let fork_id = active_session_id(&fork_panel, cx);
+        assert_eq!(fork_id, format!("{source_id}-fork").into());
+        assert_eq!(active_session_id(&panel, cx), source_id);
+        assert!(connection.fork_session_calls().is_empty());
+        assert_eq!(
+            destination.fork_session_calls(),
+            vec![(source_id.clone(), None)]
+        );
+        destination.set_next_prompt_updates(vec![acp::SessionUpdate::AgentMessageChunk(
+            acp::ContentChunk::new("fork reply".into()),
+        )]);
+        send_message(&fork_panel, cx);
+        for workspace in [&source_workspace, &fork_workspace] {
+            multi.update_in(cx, |multi, window, cx| {
+                multi.activate(workspace.clone(), None, window, cx)
+            });
+            cx.run_until_parked();
+            for (panel, id) in [(&panel, &source_id), (&fork_panel, &fork_id)] {
+                panel.update(cx, |panel, cx| panel.update_thread_work_dirs(cx));
+                panel.read_with(cx, |panel, cx| {
+                    let view = panel.active_thread_view(cx).expect("thread");
+                    assert!(!view.read(cx).history_unavailable);
+                    let thread = view.read(cx).thread.read(cx);
+                    let dirs = panel.project.read(cx).default_path_list(cx);
+                    assert_eq!(thread.work_dirs(), Some(&dirs));
+                    let metadata = ThreadMetadataStore::global(cx)
+                        .read(cx)
+                        .entry_by_session(id)
+                        .expect("saved session");
+                    assert_eq!(metadata.folder_paths(), &dirs);
+                    assert_eq!(dirs == PathList::new(&["/project"]), id == &source_id);
+                });
+            }
+        }
+    }
+
     #[gpui::test]
     async fn test_fork_thread_without_history_opens_the_active_fork(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
@@ -8940,7 +9454,9 @@ mod tests {
         let (source_id, _) =
             open_idle_thread_with_non_loadable_connection(&panel, &connection, &mut cx);
 
-        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.fork_thread(ForkDestination::SameWorkingTree, window, cx)
+        });
         cx.run_until_parked();
 
         let fork = panel.read_with(&cx, |panel, cx| {
@@ -8984,7 +9500,9 @@ mod tests {
         ]);
         send_message(&panel, &mut cx);
 
-        panel.update_in(&mut cx, |panel, window, cx| panel.fork_thread(window, cx));
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.fork_thread(ForkDestination::SameWorkingTree, window, cx)
+        });
         cx.run_until_parked();
 
         assert_eq!(

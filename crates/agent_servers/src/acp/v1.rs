@@ -1668,10 +1668,19 @@ impl AgentConnection for AcpConnection {
         self.agent_capabilities.session_capabilities.fork.is_some()
     }
 
+    fn supports_fork_session_in_worktree(&self) -> bool {
+        // Codex ACP forwards the requested cwd to thread/fork. The destination
+        // panel must be able to load that session on a separate connection.
+        self.supports_fork_session()
+            && self.supports_load_session()
+            && self.telemetry_id.as_ref() == "@agentclientprotocol/codex-acp"
+    }
+
     fn fork_session(
         self: Rc<Self>,
         source: &Entity<AcpThread>,
         cursor_id: Option<acp_v2::CursorId>,
+        project: Entity<Project>,
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<ExistingSession>> {
@@ -1680,7 +1689,6 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let source = source.read(cx);
-        let project = source.project().clone();
         let title = source.title();
         let request = acp::ForkSessionRequest::new(
             acp::SessionId::new(source.session_id().0.clone()),
@@ -9009,6 +9017,27 @@ exit 7
     }
 
     #[gpui::test]
+    async fn v1_worktree_fork_requires_verified_agent_replay_and_fork(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mut connection, _project, _, _, _, _, _keep_agent_alive) =
+            connect_fake_agent(None, cx).await;
+        let connection = Rc::get_mut(&mut connection).expect("only owner");
+        connection.agent_capabilities.load_session = true;
+        connection.agent_capabilities.session_capabilities.fork =
+            Some(acp::SessionForkCapabilities::new());
+        assert!(connection.supports_fork_session());
+        assert!(!connection.supports_fork_session_in_worktree());
+        connection.telemetry_id = "@agentclientprotocol/codex-acp".into();
+        assert!(connection.supports_fork_session_in_worktree());
+        connection.agent_capabilities.load_session = false;
+        assert!(!connection.supports_fork_session_in_worktree());
+        connection.agent_capabilities.load_session = true;
+        connection.agent_capabilities.session_capabilities.fork = None;
+        assert!(!connection.supports_fork_session_in_worktree());
+    }
+
+    #[gpui::test]
     async fn v1_fork_without_load_registers_before_immediate_update(cx: &mut gpui::TestAppContext) {
         let (mut connection, project, _, close_count, _, _, _keep_agent_alive) =
             connect_fake_agent(None, cx).await;
@@ -9021,18 +9050,23 @@ exit 7
 
         let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
         let source = cx
-            .update(|cx| {
-                connection
-                    .clone()
-                    .new_session(project, work_dirs.clone(), cx)
-            })
+            .update(|cx| connection.clone().new_session(project, work_dirs, cx))
             .await
             .expect("source session");
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({"destination": {}}))
+            .await;
+        let destination =
+            project::Project::test(fs, [std::path::Path::new("/destination")], cx).await;
         let fork = cx
             .update(|cx| {
-                connection
-                    .clone()
-                    .fork_session(&source, None, work_dirs, cx)
+                connection.clone().fork_session(
+                    &source,
+                    None,
+                    destination.clone(),
+                    destination.read(cx).default_path_list(cx),
+                    cx,
+                )
             })
             .await
             .expect("fork");
@@ -9041,6 +9075,7 @@ exit 7
         };
         cx.run_until_parked();
         thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.project(), &destination);
             assert_eq!(thread.session_id(), &acp_v2::SessionId::new("unused-fork"));
             let modes = connection
                 .session_modes(thread.session_id(), cx)

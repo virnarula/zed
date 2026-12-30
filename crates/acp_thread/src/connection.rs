@@ -105,7 +105,7 @@ pub enum AgentDescriptionFormat {
 
 pub enum ExistingSession {
     ById(acp_v2::SessionId),
-    /// Already attached to its connection, without a replay of earlier messages.
+    /// Already attached to its connection. Any supported history replay has finished.
     Active(Entity<AcpThread>),
 }
 
@@ -217,12 +217,19 @@ pub trait AgentConnection {
         false
     }
 
-    /// Forks at `cursor_id` or a position the agent chooses. Returns the new session ID
+    /// ACP does not advertise whether a fork honors a different working directory.
+    fn supports_fork_session_in_worktree(&self) -> bool {
+        false
+    }
+
+    /// Forks at `cursor_id` or a position the agent chooses.
+    /// Use the destination project for MCP configuration. Returns the new session ID
     /// for history replay, or the active thread if the agent cannot replay history.
     fn fork_session(
         self: Rc<Self>,
         _source: &Entity<AcpThread>,
         _cursor_id: Option<acp_v2::CursorId>,
+        _project: Entity<Project>,
         _work_dirs: PathList,
         _cx: &mut App,
     ) -> Task<Result<ExistingSession>> {
@@ -1477,10 +1484,15 @@ mod test_support {
             true
         }
 
+        fn supports_fork_session_in_worktree(&self) -> bool {
+            self.supports_load_session
+        }
+
         fn fork_session(
             self: Rc<Self>,
             source: &Entity<AcpThread>,
             cursor_id: Option<acp_v2::CursorId>,
+            project: Entity<Project>,
             work_dirs: PathList,
             cx: &mut App,
         ) -> Task<Result<ExistingSession>> {
@@ -1493,7 +1505,7 @@ mod test_support {
             } else {
                 ExistingSession::Active(self.create_session(
                     fork_id,
-                    source.project().clone(),
+                    project,
                     work_dirs,
                     source.title(),
                     cx,
