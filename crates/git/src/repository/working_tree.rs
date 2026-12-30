@@ -147,9 +147,11 @@ async fn listed_files(git: &GitBinary) -> Result<Vec<u8>> {
         .output()
         .await?;
     ensure!(
-        output.status.success(),
-        "Could not list working tree files: {}",
-        String::from_utf8_lossy(&output.stderr)
+        // ls-files can exit successfully after skipping an unreadable
+        // directory. A warning means we cannot guarantee a complete copy.
+        output.status.success() && output.stderr.is_empty(),
+        "Could not completely list working tree files: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
     );
     Ok(output.stdout)
 }

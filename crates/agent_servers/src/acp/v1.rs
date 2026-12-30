@@ -1680,6 +1680,7 @@ impl AgentConnection for AcpConnection {
         self: Rc<Self>,
         source: &Entity<AcpThread>,
         cursor_id: Option<acp_v2::CursorId>,
+        project: Entity<Project>,
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<ExistingSession>> {
@@ -1688,7 +1689,6 @@ impl AgentConnection for AcpConnection {
             Err(error) => return Task::ready(Err(error)),
         };
         let source = source.read(cx);
-        let project = source.project().clone();
         let title = source.title();
         let request = acp::ForkSessionRequest::new(
             acp::SessionId::new(source.session_id().0.clone()),
@@ -9050,18 +9050,23 @@ exit 7
 
         let work_dirs = PathList::new(&[std::path::Path::new("/a")]);
         let source = cx
-            .update(|cx| {
-                connection
-                    .clone()
-                    .new_session(project, work_dirs.clone(), cx)
-            })
+            .update(|cx| connection.clone().new_session(project, work_dirs, cx))
             .await
             .expect("source session");
+        let fs = fs::FakeFs::new(cx.executor());
+        fs.insert_tree("/", serde_json::json!({"destination": {}}))
+            .await;
+        let destination =
+            project::Project::test(fs, [std::path::Path::new("/destination")], cx).await;
         let fork = cx
             .update(|cx| {
-                connection
-                    .clone()
-                    .fork_session(&source, None, work_dirs, cx)
+                connection.clone().fork_session(
+                    &source,
+                    None,
+                    destination.clone(),
+                    destination.read(cx).default_path_list(cx),
+                    cx,
+                )
             })
             .await
             .expect("fork");
@@ -9070,6 +9075,7 @@ exit 7
         };
         cx.run_until_parked();
         thread.read_with(cx, |thread, cx| {
+            assert_eq!(thread.project(), &destination);
             assert_eq!(thread.session_id(), &acp_v2::SessionId::new("unused-fork"));
             let modes = connection
                 .session_modes(thread.session_id(), cx)

@@ -7385,6 +7385,49 @@ mod tests {
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[gpui::test]
+    async fn test_working_tree_fork_rejects_incomplete_file_listing(cx: &mut TestAppContext) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().expect("scratch directory");
+        let root = temp.path().canonicalize().expect("canonical path");
+        let parent = root.join("source");
+        git_init_repo(&parent);
+        git_command(&parent, ["commit", "--allow-empty", "-m", "base"]);
+        let repo = RealGitRepository::new(
+            &parent.join(".git"),
+            None,
+            Some("git".into()),
+            cx.executor(),
+        )
+        .expect("repository");
+        let hidden = parent.join("hidden");
+        fs::create_dir(&hidden).expect("directory");
+        fs::write(hidden.join("note"), "untracked").expect("note");
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o111)).expect("restrict access");
+        // Privileged test runners can still enumerate the directory.
+        let unreadable = fs::read_dir(&hidden).is_err();
+        let child = root.join("child");
+        let result = repo
+            .create_worktree(CreateWorktreeTarget::WorkingTree, child.clone())
+            .await;
+        fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).expect("restore access");
+        if unreadable {
+            let error = result.expect_err("incomplete listing");
+            assert!(format!("{error:#}").contains("hidden"));
+            assert!(!child.exists());
+            assert_eq!(repo.worktrees().await.expect("worktrees").len(), 1);
+        } else {
+            result.expect("complete listing");
+            assert_eq!(
+                fs::read(child.join("hidden/note")).expect("copy"),
+                b"untracked"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[gpui::test]
     async fn test_working_tree_fork_rejects_unsafe_destinations_and_special_files(
         cx: &mut TestAppContext,
     ) {

@@ -764,7 +764,7 @@ pub fn create_snapshot_worktree_workspace(
     repo: Entity<Repository>,
     window: &mut gpui::Window,
     cx: &mut gpui::Context<Workspace>,
-) -> anyhow::Result<Task<anyhow::Result<Entity<Workspace>>>> {
+) -> anyhow::Result<Task<anyhow::Result<(Entity<Workspace>, PathBuf)>>> {
     anyhow::ensure!(
         workspace.active_worktree_creation().label.is_none(),
         "A worktree creation is already in progress"
@@ -830,7 +830,7 @@ pub fn create_snapshot_worktree_workspace(
                 "Could not verify the new Git worktree at {}",
                 path.display()
             );
-            Ok(created)
+            Ok((created, path))
         }
         .await;
         if result.is_err() {

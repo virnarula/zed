@@ -1581,14 +1581,14 @@ impl AgentConnection for AcpV2Connection {
         self: Rc<Self>,
         source: &Entity<AcpThread>,
         cursor_id: Option<acp::CursorId>,
+        project: Entity<Project>,
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<ExistingSession>> {
         let source = source.read(cx);
-        let project = source.project();
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
-            mcp_configurations_for_project(project, cx),
+            mcp_configurations_for_project(&project, cx),
             &work_dirs,
             |path| path_style.is_absolute(path),
         ) {
@@ -2768,6 +2768,7 @@ mod tests {
             harness.client.clone().fork_session(
                 &thread,
                 thread.read(cx).fork_cursor_at_end(),
+                thread.read(cx).project().clone(),
                 PathList::new(&[session_path("a")]),
                 cx,
             )
