@@ -1684,6 +1684,10 @@ impl ThreadView {
                 }
             }
             ViewEvent::TerminalMovedToBackground(tool_call_id) => {
+                self.expanded_compact_tool_outputs.remove(&tool_call_id);
+                self.list_state
+                    .remeasure_items(event.entry_index..event.entry_index + 1);
+                cx.notify();
                 self.entry_view_state.update(cx, |state, _cx| {
                     state.collapse_tool_call(tool_call_id);
                 });
@@ -7894,7 +7898,7 @@ fn compact_tool_summary(
                 latest_running = Some(index);
             }
         }
-        if failed {
+        if failed && status != ToolCallStatus::Canceled {
             summary.failed_count += 1;
         }
     }
@@ -7919,7 +7923,9 @@ impl ThreadView {
                 .collect();
             compact_tool_group_ranges(thread.entries().iter().map(|entry| {
                 matches!(entry, AgentThreadEntry::ToolCall(tool)
-                    if tool.status() != ToolCallStatus::WaitingForConfirmation
+                    if (tool.status() != ToolCallStatus::Canceled
+                        || Self::tool_call_has_visible_content(tool, cx))
+                    && tool.status() != ToolCallStatus::WaitingForConfirmation
                     && tool.authorization_id().is_none()
                     && !permission_tools.contains(&tool.id)
                     && tool.sandbox_not_applied.is_none()
@@ -7949,10 +7955,33 @@ impl ThreadView {
         }
     }
 
+    fn tool_call_has_visible_content(tool_call: &ToolCall, cx: &App) -> bool {
+        tool_call.content().iter().any(|content| match content {
+            ToolCallContent::ContentBlock { block, .. } => block.visible_content(cx),
+            ToolCallContent::Diff(_)
+            | ToolCallContent::LegacyDiff { .. }
+            | ToolCallContent::Terminal { .. } => true,
+            ToolCallContent::DiffPatch { render, .. } => {
+                !render.files.is_empty()
+                    || render
+                        .fallback
+                        .as_ref()
+                        .is_some_and(|markdown| !markdown.read(cx).source().is_empty())
+            }
+            ToolCallContent::SessionReference(_) => true,
+            ToolCallContent::Text { markdown, .. } | ToolCallContent::Other { markdown, .. } => {
+                !markdown.read(cx).source().is_empty()
+            }
+        })
+    }
+
     fn compact_tool_failed(tool_call: &ToolCall, cx: &App) -> bool {
+        if tool_call.status() == ToolCallStatus::Canceled {
+            return false;
+        }
         matches!(
             tool_call.status(),
-            ToolCallStatus::Failed | ToolCallStatus::Rejected | ToolCallStatus::Canceled
+            ToolCallStatus::Failed | ToolCallStatus::Rejected
         ) || tool_call.terminals().any(|terminal| {
             terminal.read(cx).output().is_some_and(|output| {
                 output.exit_status.exit_code.is_some_and(|code| code != 0)
@@ -7969,6 +7998,10 @@ impl ThreadView {
                 .into_any_element()
         } else {
             match tool.status() {
+                ToolCallStatus::Canceled => Label::new("Canceled")
+                    .size(LabelSize::Small)
+                    .color(Color::Muted)
+                    .into_any_element(),
                 ToolCallStatus::InProgress => SpinnerLabel::new()
                     .size(LabelSize::Small)
                     .into_any_element(),
@@ -8505,33 +8538,10 @@ impl ThreadView {
                     },
                 ),
             AgentThreadEntry::ToolCall(tool_call) => {
-                // A canceled tool call that produced visible output is still worth
-                // showing, but one that was canceled before producing anything just
-                // renders as a useless "Canceled" card — hide those entirely.
-                if matches!(tool_call.status(), ToolCallStatus::Canceled) {
-                    let has_visible_content =
-                        tool_call.content().iter().any(|content| match content {
-                            ToolCallContent::ContentBlock { block, .. } => {
-                                block.visible_content(cx)
-                            }
-                            ToolCallContent::Diff(_)
-                            | ToolCallContent::LegacyDiff { .. }
-                            | ToolCallContent::Terminal { .. } => true,
-                            ToolCallContent::DiffPatch { render, .. } => {
-                                !render.files.is_empty()
-                                    || render.fallback.as_ref().is_some_and(|markdown| {
-                                        !markdown.read(cx).source().is_empty()
-                                    })
-                            }
-                            ToolCallContent::SessionReference(_) => true,
-                            ToolCallContent::Text { markdown, .. }
-                            | ToolCallContent::Other { markdown, .. } => {
-                                !markdown.read(cx).source().is_empty()
-                            }
-                        });
-                    if !has_visible_content {
-                        return Empty.into_any();
-                    }
+                if tool_call.status() == ToolCallStatus::Canceled
+                    && !Self::tool_call_has_visible_content(tool_call, cx)
+                {
+                    return Empty.into_any();
                 }
 
                 let tool_call = self.render_any_tool_call(
@@ -15765,7 +15775,7 @@ mod tests {
             CompactToolSummary {
                 latest_active: Some(2),
                 active_count: 3,
-                failed_count: 2,
+                failed_count: 1,
             }
         );
         assert_eq!(
