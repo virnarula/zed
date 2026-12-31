@@ -79,3 +79,11 @@ before treating its binary as verification of a later main update. These local
 scripts and cached build dependencies are not part of the fork.
 
 Keep pushes, GitHub settings changes, and PR creation as separate explicit actions.
+
+## Proposed: Compact Tool Calls
+
+Status: proposed for review, not merged. Original implementation: `7d063095e6fe873ef3fb9812b8e0c6169ec79a45`; integrated on fork main `2d49c472f4` in an isolated review branch.
+
+Consecutive eligible tool calls form expandable groups by default (`agent.compact_tool_calls: true`). Group, input, and output disclosures preserve access to details; disabling the setting restores legacy cards. Pending permissions, sandbox warnings, and subagent/session references remain outside groups. Grouping consumes shared ACP entries rather than a Codex-specific agent path. Generic ACP simulation is evidence of adapter neutrality; live adapter sessions are separate validation.
+
+Formatting and diff whitespace checks passed on the integrated branch. Targeted regression compilation is pending; the earlier feature-branch test/build and Mac demo do not substitute for integrated-branch validation. Record the review and merge outcome in a follow-up entry.
