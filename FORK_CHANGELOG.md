@@ -79,3 +79,19 @@ before treating its binary as verification of a later main update. These local
 scripts and cached build dependencies are not part of the fork.
 
 Keep pushes, GitHub settings changes, and PR creation as separate explicit actions.
+
+## Proposed: Compact Tool Calls
+
+Status: proposed for review, not merged. Original implementation: `7d063095e6fe873ef3fb9812b8e0c6169ec79a45`; integrated on fork main `2d49c472f4` in an isolated review branch.
+
+Consecutive eligible tool calls form expandable groups by default (`agent.compact_tool_calls: true`). Group, input, and output disclosures preserve access to details; disabling the setting restores legacy cards. Pending permissions, sandbox warnings, and subagent/session references remain outside groups. Grouping consumes shared ACP entries rather than a Codex-specific agent path. Generic ACP simulation is evidence of adapter neutrality; live adapter sessions are separate validation.
+
+Formatting and diff whitespace checks passed on the integrated branch. Targeted regression compilation is pending; the earlier feature-branch test/build and Mac demo do not substitute for integrated-branch validation. Record the review and merge outcome in a follow-up entry.
+
+### Changed: Compact Tool Calls review corrections (proposed)
+
+- Apply the existing cancellation visibility predicate before grouping as well as in legacy rendering. Canceled calls without visible content stay hidden; visible canceled calls have a muted Canceled status and are excluded from failure counts, including terminal exit failures.
+- A terminal background event clears only that call's compact output disclosure, refreshes its row, and retains group and command disclosure alongside the existing legacy collapse.
+- Seven focused compact-tool tests pass, including generic ACP v2 cancellation UI, legacy visibility, mixed-status summary, and the actual terminal background event handler. No Codex-specific condition was added.
+- Full integrated agent_ui regression suite passed: 627 tests, zero failures. Optimized binary build and live external adapter/desktop smoke were not repeated for these corrections; deterministic GPUI interaction tests exercise the UI path. The isolated worktree has no optimized build cache, so a fresh optimized build was deferred to avoid concurrent clean-build resource use.
+- Still proposed, not merged. The temporary README review marker was removed separately with Vir's explicit approval.
